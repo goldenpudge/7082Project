@@ -5,4 +5,5 @@ __pycache__/
 data/
 .env
 outputs/
+reports/
 .DS_Store

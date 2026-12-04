@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 
-from tools.client import ToolClient
+from tools.client import ToolClient, _extract_filing_section
 from tools.demo_provider import DemoTicker
 
 
@@ -33,6 +33,14 @@ class ToolTests(unittest.TestCase):
             self.assertEqual(result["data_kind"], "synthetic_demo")
             json.dumps(result, allow_nan=False)
             self.assertTrue(all(source["source_url"] is None for source in result["sources"]))
+
+    def test_second_company_does_not_reuse_the_first_company_evidence(self):
+        self.financials()
+        self.client.call_tool("get_financial_statements", {
+            "symbol": "NVDA", "frequency": "quarterly", "periods": 2})
+        derived = self.client.call_tool("compute_derived_metrics", {})
+        self.assertEqual(derived["symbol"], "NVDA")
+        self.assertEqual(derived["data"]["frequency"], "quarterly")
 
     def test_invalid_arguments_do_not_contact_provider(self):
         factory = Mock(side_effect=AssertionError("should not be called"))
@@ -160,6 +168,55 @@ class ToolTests(unittest.TestCase):
         result = self.financials(client)
         self.assertEqual(result["error"]["code"], "STORAGE_ERROR")
         self.assertFalse(result["error"]["retryable"])
+
+
+class FilingSectionTests(unittest.TestCase):
+    """The locator must prefer the real section over the table of contents."""
+
+    BODY = " ".join(["Revenue growth was driven by services and iPhone demand."] * 60)
+
+    def test_toc_and_cross_reference_do_not_win(self):
+        text = (
+            "TABLE OF CONTENTS "
+            "Item 7. Management's Discussion and Analysis of Financial Condition and Results of Operations 20 "
+            "Item 7A. Quantitative and Qualitative Disclosures About Market Risk 35 "
+            "Item 8. Financial Statements and Supplementary Data 40 "
+            + "Cover page disclosure. " * 60
+            + "Item 7. Management's Discussion and Analysis of Financial Condition and Results of Operations "
+            + self.BODY
+            + " For more detail on market risk, see Item 7A. "
+            + "Liquidity and Capital Resources. Cash and cash equivalents were 30 billion. "
+            + "Critical Accounting Estimates. "
+            + "Item 7A. Quantitative and Qualitative Disclosures About Market Risk "
+            + "Interest rate risk. "
+            + "Item 8. Financial Statements and Supplementary Data "
+        )
+        located = _extract_filing_section(text, "10-K", "mda", 12000)
+        self.assertIsNotNone(located)
+        self.assertEqual(located["confidence"], "high")
+        self.assertIn("Revenue growth was driven", located["text"])
+        self.assertIn("see Item 7A", located["text"])
+        self.assertNotIn("Item 7A. Quantitative", located["text"])
+        self.assertGreater(located["char_range"][0], len("TABLE OF CONTENTS"))
+
+    def test_missing_section_returns_none(self):
+        self.assertIsNone(
+            _extract_filing_section("Item 1. Business. We sell products.", "10-K", "mda", 12000)
+        )
+
+    def test_10q_risk_factors_prefers_part_ii_body(self):
+        text = (
+            "TABLE OF CONTENTS Part II Item 1A Risk Factors 30 Item 2 Unregistered Sales 31 "
+            + "Part I financial information. " * 80
+            + "Part II. Other Information Item 1A. Risk Factors "
+            + self.BODY
+            + " We face competition and could adversely affect our business. "
+            + "Item 2. Unregistered Sales of Equity Securities and Use of Proceeds "
+        )
+        located = _extract_filing_section(text, "10-Q", "risk_factors", 12000)
+        self.assertIsNotNone(located)
+        self.assertIn("We face competition", located["text"])
+        self.assertNotIn("Item 2. Unregistered", located["text"])
 
 
 if __name__ == "__main__":

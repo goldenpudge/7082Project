@@ -1,4 +1,4 @@
-"""The LangGraph pipeline: plan -> analyst -> summarizer -> writer -> finalize.
+"""The LangGraph pipeline: plan -> analyst -> summarizer -> writer -> verify -> finalize.
 
 Two levels of control are deliberately kept apart:
 
@@ -21,8 +21,10 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 from typing import TypedDict
 
+from jsonschema import Draft202012Validator
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
@@ -30,11 +32,20 @@ from langgraph.graph import END, START, StateGraph
 from agent import config as cfg
 from agent.prompts import (
     ANALYST_PROMPT,
+    FINDINGS_SCHEMA,
     METRIC_WHITELIST,
     PLAN_SCHEMA,
     PLANNER_PROMPT,
+    SUMMARIZER_FALLBACK_PROMPT,
     SUMMARIZER_PROMPT,
     WRITER_PROMPT,
+)
+from agent.verify import (
+    build_metric_index,
+    match_statement_finding,
+    metric_key,
+    traceable_value,
+    verify_report,
 )
 from tools.client import TOOL_SPECS
 
@@ -60,10 +71,15 @@ class ResearchState(TypedDict, total=False):
     sources: list  # deduplicated provenance, rendered into the report appendix
     tool_log: list  # which tools the model chose, with which arguments and status
     warnings: list
+    derived: dict  # ratios computed in code from the statement evidence
     analysis: str
-    summary: str
+    findings: dict  # structured, numbered, evidence-checked claims from the summarizer
+    summary: str  # unstructured fallback, used only when findings are unavailable
     report: str
     report_path: str
+    verify_attempts: int
+    verify_feedback: str
+    verify_retry: bool
 
 
 def build_llm():
@@ -173,6 +189,11 @@ def _slim_financials(data):
                 },
                 "source_ref": _source_label(period.get("source_id")),
             })
+        # A column whose every metric is null carries no information. Hide it from
+        # the model view so the analysis describes only the periods it can use; the
+        # full envelope stays in the audit record.
+        periods = [period for period in periods
+                   if any(metric["value"] is not None for metric in period["metrics"].values())]
         statements[name] = {"status": statement.get("status"), "periods": periods}
     return {
         "frequency": data.get("frequency"),
@@ -180,6 +201,23 @@ def _slim_financials(data):
         "historical_as_of_supported": data.get("historical_as_of_supported"),
         "statements": statements,
     }
+
+
+def _usable_periods(envelope):
+    """Periods that actually carry a value, income statement first, else any statement."""
+    statements = ((envelope or {}).get("data") or {}).get("statements") or {}
+    order = ["income_statement"] + [name for name in statements if name != "income_statement"]
+    for name in order:
+        periods = (statements.get(name) or {}).get("periods") or []
+        usable = {
+            period.get("period_end") for period in periods
+            if period.get("period_end")
+            and any((cell or {}).get("value") is not None
+                    for cell in (period.get("metrics") or {}).values())
+        }
+        if usable:
+            return len(usable)
+    return 0
 
 
 def _projection(envelope):
@@ -211,6 +249,111 @@ def _projection(envelope):
 
 def _as_json(value):
     return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+
+
+_MATERIALITY = {"high": 0, "medium": 1, "low": 2}
+_FINDING_KIND = {"percent": "percent", "money": "money", "per_share": "money",
+                 "ratio": "number", "count": "number"}
+_STATEMENT_SOURCES = ("income_statement", "balance_sheet", "cash_flow")
+
+
+def _derived_value(derived, metric, period_end):
+    """Return (metric cell, period block) from the computed block, or (None, None)."""
+    key = metric_key(metric)
+    for period in derived.get("periods") or []:
+        if period.get("period_end") != period_end:
+            continue
+        for name, cell in (period.get("metrics") or {}).items():
+            if cell and metric_key(name) == key:
+                return cell, period
+    return None, None
+
+
+def _normalize_findings(raw, plan, derived, evidence):
+    """Validate, align to the computed block, dedupe, order and number the findings.
+
+    Anything that cannot be traced to the evidence is dropped and reported, so the
+    writer never receives an invented figure. Ordering is the plan's focus order,
+    then materiality, then the newest period first; ids follow that final order.
+    """
+    items = raw.get("findings") if isinstance(raw, dict) else None
+    if not isinstance(items, list):
+        return [], ["The summarizer did not return a findings list."]
+    kept, dropped = [], []
+    metric_index = build_metric_index(evidence, derived)
+    for item in items:
+        if not isinstance(item, dict):
+            dropped.append("A finding was not an object and was dropped.")
+            continue
+        missing = [key for key in ("claim", "metric", "value", "period_end", "source")
+                   if item.get(key) in (None, "")]
+        try:
+            value = float(item.get("value"))
+        except (TypeError, ValueError):
+            value = None
+        if missing or value is None:
+            dropped.append("A finding was dropped for missing field(s): "
+                           + (", ".join(missing) or "value") + ".")
+            continue
+        metric = str(item["metric"])
+        source = str(item.get("source") or "")
+        period_end = str(item["period_end"])
+        unit = str(item.get("unit") or "number")
+        currency = item.get("currency")
+        cell, period = _derived_value(derived, metric, period_end)
+        if cell is not None:
+            metric = metric_key(metric)
+            value = cell.get("value")
+            unit = cell.get("unit") or unit
+            currency = (period or {}).get("currency") or currency
+        elif source in _STATEMENT_SOURCES:
+            metric, expected, problem = match_statement_finding(
+                metric_index, source, metric, period_end, value,
+            )
+            if problem:
+                dropped.append(f"The finding '{metric}' was dropped: {problem}.")
+                continue
+            value = expected
+        elif source == "derived":
+            dropped.append(
+                f"The finding '{metric}' ({period_end}) is not in the computed block "
+                "for that period and was dropped."
+            )
+            continue
+        elif not traceable_value(value, _FINDING_KIND.get(unit, "number"),
+                                 evidence, derived):
+            dropped.append(f"The finding '{metric}' ({value}) is not traceable to the "
+                           "evidence and was dropped.")
+            continue
+        kept.append({
+            "claim": str(item["claim"]).strip(),
+            "metric": metric,
+            "value": value,
+            "unit": unit,
+            "currency": currency,
+            "period_end": period_end,
+            "period_label": item.get("period_label") or period_end,
+            "source": str(item["source"]),
+            "direction": item.get("direction"),
+            "materiality": item.get("materiality") or "medium",
+            "confidence": item.get("confidence") or "medium",
+        })
+
+    unique, seen = [], set()
+    for item in kept:
+        key = (item["metric"], item["period_end"], item["claim"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+
+    focus = list((plan or {}).get("focus") or [])
+    unique.sort(key=lambda item: item["period_end"], reverse=True)
+    unique.sort(key=lambda item: _MATERIALITY.get(item["materiality"], 1))
+    unique.sort(key=lambda item: focus.index(item["metric"]) if item["metric"] in focus
+                else len(focus))
+    for index, item in enumerate(unique, 1):
+        item["id"] = f"F{index}"
+    return unique, dropped
 
 
 def _default_plan(symbol, demo):
@@ -307,29 +450,51 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
             "get_price_history": {"symbol": symbol, "start": start, "end": end},
         }
 
-        def bundle(analysis):
+        def bundle(analysis, derived):
             return {
+                "plan": plan,
                 "evidence": evidence,
                 "sources": sources,
                 "tool_log": tool_log,
                 "warnings": _dedupe(warnings),
                 "analysis": analysis,
+                "derived": derived,
             }
 
+        # The mandatory tools run before any prose exists: the ratios have to be
+        # computed in code first, and the model must quote them rather than do the
+        # arithmetic itself. Their projections are handed to the model below.
+        prefetched = [_projection(run_tool(name, required_arguments[name]))
+                      for name in cfg.REQUIRED_TOOLS]
+        # The ratios come from a registered tool that reads the statements fetched
+        # just above, so the planner's frequency and period count are the only
+        # range it can possibly use.
+        derived = run_tool("compute_derived_metrics", {}).get("data") or {}
+
+        # Reconcile the plan with what the provider actually returned before any
+        # prompt sees it, so the model is never asked to deliver periods that carry
+        # no data. The requested count stays in the tool envelope for the audit record.
+        financials = next((item for item in evidence
+                           if item.get("tool") == "get_financial_statements"), None)
+        available = _usable_periods(financials)
+        if available and available < int(plan.get("periods") or 0):
+            plan = {**plan, "periods": available}
+
         if llm is None:
-            for name in cfg.REQUIRED_TOOLS:
-                run_tool(name, required_arguments[name])
-            return bundle("[DRY RUN] analyst model skipped: only the mandatory tools were called.")
+            return bundle("[DRY RUN] analyst model skipped: only the mandatory tools were called.", derived)
 
         company = cfg.CATALOG[symbol]
         messages = [
             SystemMessage(content=ANALYST_PROMPT.format(
                 company=company["name"], symbol=symbol, mode=mode,
                 today=date.today().isoformat(), price_window=f"{start} to {end}",
-                plan=_as_json(plan), required=", ".join(cfg.REQUIRED_TOOLS),
+                plan=_as_json(plan), derived=_as_json(derived),
+                required=", ".join(cfg.REQUIRED_TOOLS),
             )),
             HumanMessage(content=(
-                "Collect the evidence you need with the tools, then write the analysis."
+                "The mandatory tools have already run; their results are below.\n\n"
+                + "\n\n".join(_as_json(item) for item in prefetched)
+                + "\n\nCall any tool the rules require, then write the analysis."
             )),
         ]
         runner = llm.bind_tools(_tool_schemas())
@@ -355,30 +520,14 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
             if not allowed:
                 break
 
-        # A failed call does not satisfy the floor: the tool has to actually deliver.
-        called = {entry["tool"] for entry in tool_log if entry["status"] != "error"}
-        missing = [name for name in cfg.REQUIRED_TOOLS if name not in called]
         text = "" if (response is None or response.tool_calls) else _message_text(response).strip()
-        if missing:
-            # ToolMessage must answer a tool_call_id, so the injected data travels as a
-            # human turn instead: still visible to the model, still auditable on disk.
-            blocks = [
-                _as_json(_projection(run_tool(name, required_arguments[name])))
-                for name in missing
-            ]
-            messages.append(HumanMessage(content=(
-                "The pipeline requires these tools to run every time, so it collected the "
-                "missing results for you:\n\n" + "\n\n".join(blocks)
-                + "\n\nNow write the analysis using the tool results above."
-            )))
-            text = ""
         if not text:
-            if not missing:
-                messages.append(HumanMessage(content=(
-                    "Write the analysis now, using only the tool results above."
-                )))
+            messages.append(HumanMessage(content=(
+                "Write the analysis now, using only the tool results and the computed "
+                "metrics above."
+            )))
             text = _message_text(llm.invoke(messages)).strip()
-        return bundle(text)
+        return bundle(text, derived)
 
     def _context(state: ResearchState) -> dict:
         company = cfg.CATALOG[state["symbol"]]
@@ -391,28 +540,104 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
 
     def summarizer_node(state: ResearchState) -> dict:
         if llm is None:
-            return {"summary": "[DRY RUN] summarizer step skipped: no model configured."}
+            return {
+                "findings": {"findings": [], "unanswered_questions": [], "caveats": []},
+                "summary": "[DRY RUN] summarizer step skipped: no model configured.",
+            }
         context = _context(state)
         prompt = SUMMARIZER_PROMPT.format(
-            company=context["company"], symbol=context["symbol"], analysis=state["analysis"],
+            **context,
+            analysis=state.get("analysis") or "",
+            derived=_as_json(state.get("derived") or {}),
         )
-        return {"summary": _message_text(llm.invoke(prompt))}
+        # Function calling for the same provider reason as the planner.
+        extractor = llm.with_structured_output(FINDINGS_SCHEMA, method="function_calling")
+        validator = Draft202012Validator(FINDINGS_SCHEMA)
+        error = ""
+        for _ in range(2):
+            attempt = prompt if not error else (
+                prompt + "\n\nYour previous output was rejected: " + error
+                + "\nReturn the structured findings again, fixing exactly these problems."
+            )
+            try:
+                candidate = extractor.invoke(attempt)
+                problems = [issue.message for issue in validator.iter_errors(candidate)][:3]
+                kept, dropped = _normalize_findings(
+                    candidate or {}, state.get("plan") or {},
+                    state.get("derived") or {}, state.get("evidence") or [],
+                )
+                if kept and not problems:
+                    findings = dict(candidate) if isinstance(candidate, dict) else {}
+                    findings["findings"] = kept
+                    return {"findings": findings,
+                            "warnings": _dedupe(state.get("warnings") or []) + _dedupe(dropped)}
+                error = "; ".join(problems) or (
+                    "no finding survived validation: " + " ".join(dropped[:3]))
+            except Exception as exc:  # provider or parsing failure
+                error = f"{type(exc).__name__}: {exc}"
+        summary = _message_text(llm.invoke(SUMMARIZER_FALLBACK_PROMPT.format(
+            **context, analysis=state.get("analysis") or "",
+        )))
+        return {
+            "findings": {"findings": [], "unanswered_questions": [], "caveats": []},
+            "summary": summary,
+            "warnings": _dedupe(state.get("warnings") or []) + [
+                "Structured findings unavailable; the writer used the unstructured summary."
+            ],
+        }
 
     def writer_node(state: ResearchState) -> dict:
         if llm is None:
             return {"report": "[DRY RUN] writer step skipped: no model configured."}
+        feedback = (state.get("verify_feedback") or "").strip() or "None."
+        structured = (state.get("findings") or {}).get("findings") or []
+        if structured:
+            findings_block = _as_json(state["findings"])
+        else:
+            findings_block = (
+                "STRUCTURED FINDINGS UNAVAILABLE. Use the analyst text below; do not add "
+                "numbers that are not in it or in the computed block.\n\n"
+                + (state.get("summary") or "")
+            )
         prompt = WRITER_PROMPT.format(
-            summary=state["summary"],
-            analysis=state["analysis"],
+            findings=findings_block,
+            analysis=state.get("analysis") or "",
+            derived=_as_json(state.get("derived") or {}),
+            feedback=feedback,
             sections="\n".join(f"## {name}" for name in cfg.REPORT_SECTIONS),
             **_context(state),
         )
-        return {"report": _message_text(llm.invoke(prompt))}
+        return {"report": _message_text(llm.invoke(prompt)), "verify_feedback": ""}
+
+    def verify_node(state: ResearchState) -> dict:
+        """Deterministic gate between the draft and the audit appendix."""
+        if llm is None:
+            return {"verify_retry": False}
+        result = verify_report(
+            state.get("report") or "",
+            state.get("evidence") or [],
+            state.get("derived") or {},
+            findings=state.get("findings") or {},
+        )
+        attempts = state.get("verify_attempts", 0)
+        if result["blocking"] and attempts < 1:
+            return {
+                "verify_attempts": attempts + 1,
+                "verify_feedback": "\n".join(f"- {item}" for item in result["blocking"]),
+                "verify_retry": True,
+            }
+        injected = [f"Automated check: {item}" for item in result["blocking"]]
+        injected.extend(result["warnings"])
+        return {"verify_retry": False, "warnings": _dedupe(state.get("warnings") or []) + injected}
+
+    def after_verify(state: ResearchState) -> str:
+        return "writer" if state.get("verify_retry") else "finalize"
 
     def finalize_node(state: ResearchState) -> dict:
         """Deterministic tail: the model never formats provenance."""
         symbol = state["symbol"]
-        body = state["report"].rstrip()
+        # Finding ids are an intermediate aid; the reader never sees them.
+        body = re.sub(r"[ \t]*\[F\d+\]", "", state["report"]).rstrip()
         if demo:
             body = ("> **Synthetic demo data.** Every figure below comes from an invented "
                     "teaching provider, not from a real filing.\n\n" + body)
@@ -427,7 +652,10 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
             lines.append(f"- `{entry['tool']}` — `{arguments}` — {status}")
         lines.extend(["", "## Sources", ""])
         for source in state["sources"]:
-            url = source.get("source_url") or "no URL (synthetic demo)"
+            if source.get("source_url"):
+                url = source["source_url"]
+            else:
+                url = "no URL (synthetic demo)" if demo else "no URL (computed locally)"
             lines.append(
                 f"- `{source['source_id']}` — {source['provider']} — {url} — "
                 f"file `{source['raw_path']}` — sha256 `{source['sha256']}`"
@@ -444,11 +672,13 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
     graph.add_node("analyst", analyst_node)
     graph.add_node("summarizer", summarizer_node)
     graph.add_node("writer", writer_node)
+    graph.add_node("verify", verify_node)
     graph.add_node("finalize", finalize_node)
     graph.add_edge(START, "plan")
     graph.add_edge("plan", "analyst")
     graph.add_edge("analyst", "summarizer")
     graph.add_edge("summarizer", "writer")
-    graph.add_edge("writer", "finalize")
+    graph.add_edge("writer", "verify")
+    graph.add_conditional_edges("verify", after_verify, {"writer": "writer", "finalize": "finalize"})
     graph.add_edge("finalize", END)
     return graph.compile()

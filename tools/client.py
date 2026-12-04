@@ -6,21 +6,29 @@ Workflow entry point:
 """
 
 from datetime import date, datetime, timezone
+from html import unescape
 import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import uuid
 
 from jsonschema import Draft202012Validator
 import pandas as pd
 
 from paths import ROOT
+from tools.derived import derive_metrics, save_derived
 from tools.market_data import resolve_company, summarize_prices
 
 SCHEMA_VERSION = "0.2"
 TOOL_SPECS = json.loads((ROOT / "tool_specs.json").read_text(encoding="utf-8"))
 SPECS = {spec["name"]: spec for spec in TOOL_SPECS}
+
+# These tools compute from evidence already fetched in this run, so they are
+# dispatched before a ticker is created or a provider run folder is opened.
+LOCAL_TOOLS = {"compute_derived_metrics"}
+EVIDENCE_TOOLS = ("get_financial_statements", "get_company_profile")
 
 # (stable metric name, provider row candidates, unit type)
 STATEMENTS = {
@@ -44,6 +52,172 @@ STATEMENTS = {
         ("free_cash_flow", ["Free Cash Flow"], "money"),
     ]),
 }
+
+# Sections this pipeline can locate in a filing. The Item number is optional: it
+# is a useful signal but not the locator, because wording changes between filers.
+FILING_SECTIONS = {
+    ("10-K", "mda"): r"(?:item\s*7\s*\.?\s*)?management['’]?s\s+discussion\s+and\s+analysis",
+    ("10-Q", "mda"): r"(?:item\s*2\s*\.?\s*)?management['’]?s\s+discussion\s+and\s+analysis",
+    ("10-K", "risk_factors"): r"(?:item\s*1a\s*\.?\s*)?risk\s+factors",
+    ("10-Q", "risk_factors"): (
+        r"(?:part\s+ii\s*[-–—:,]?\s*)?(?:item\s*1a\s*\.?\s*)?risk\s+factors"
+    ),
+    ("10-K", "liquidity"): r"liquidity\s+and\s+capital\s+resources",
+    ("10-Q", "liquidity"): r"liquidity\s+and\s+capital\s+resources",
+    ("10-K", "segments"): r"segment\s+(information|results|operating\s+performance|reporting)",
+    ("10-Q", "segments"): r"segment\s+(information|results|operating\s+performance|reporting)",
+}
+
+# Where the selected section stops. The end marker must look like a heading, not
+# like a cross-reference such as "read in conjunction with Item 8".
+SECTION_ENDINGS = {
+    ("10-K", "mda"): (
+        r"item\s*7a\.?\s*(?:quantitative|qualitative)|item\s*8\.?\s*financial\s+statements"
+    ),
+    ("10-K", "risk_factors"): r"item\s*1b\.?\s*(?:unresolved|staff)|item\s*2\.?\s*properties",
+    ("10-Q", "mda"): r"item\s*3\.?\s*quantitative|item\s*4\.?\s*controls",
+    ("10-Q", "risk_factors"): r"item\s*2\.?\s*unregistered|item\s*3\.?\s*defaults",
+    ("10-K", "liquidity"): (
+        r"critical\s+accounting\s+(?:policies|estimates)"
+        r"|item\s*7a\.?\s*(?:quantitative|qualitative)"
+    ),
+    ("10-Q", "liquidity"): (
+        r"critical\s+accounting\s+(?:policies|estimates)"
+        r"|item\s*3\.?\s*(?:quantitative|defaults)|item\s*4\.?\s*controls"
+    ),
+    ("10-K", "segments"): (
+        r"liquidity\s+and\s+capital\s+resources"
+        r"|item\s*7a\.?\s*(?:quantitative|qualitative)"
+    ),
+    ("10-Q", "segments"): (
+        r"liquidity\s+and\s+capital\s+resources|item\s*3\.?\s*(?:quantitative|defaults)"
+    ),
+}
+
+# Sub-headings that normally appear inside the real section rather than in the
+# table of contents or a cross-reference.
+SECTION_SIGNALS = {
+    "mda": ("results of operations", "liquidity and capital resources", "critical accounting"),
+    "risk_factors": ("risk factors", "we face", "could adversely", "our business"),
+    "liquidity": ("cash and cash equivalents", "capital expenditures", "contractual obligations"),
+    "segments": ("segment", "revenue", "gross margin"),
+}
+
+_NEXT_ITEM_HEADING = re.compile(r"\bitem\s+\d+[a-z]?\s*\.", re.IGNORECASE)
+_HEADING_PREFIX = re.compile(
+    r"(?:see|refer to|described in|included in|discussed in)\s*$", re.IGNORECASE,
+)
+
+
+def _clean_filing_html(raw_html):
+    """Flatten a filing to text, removing the inline-XBRL block first."""
+    text = re.sub(r"<script\b.*?</script>", " ", raw_html, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<style\b.*?</style>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+    # Inline XBRL keeps context ids and taxonomy URLs in a hidden header. Stripping
+    # tags alone would leave that machine metadata as the first 6000 characters.
+    text = re.sub(r"<ix:header\b.*?</ix:header>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<ix:hidden\b.*?</ix:hidden>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _is_heading_context(text, pos):
+    """False when the match is a cross-reference such as 'see Item 7A'."""
+    before = text[max(0, pos - 120):pos]
+    return _HEADING_PREFIX.search(before) is None
+
+
+def _score_candidate(text, match, end, form_type, section):
+    heading = match.group(0)
+    body = text[match.end():end]
+    window = body[:3000].lower()
+    score = 0
+
+    # An Item number is a strong signal, but the heading text alone is enough.
+    if re.search(r"item\s*\d+[a-z]?\s*\.", heading, re.IGNORECASE):
+        score += 2
+
+    # Table-of-contents entries are followed by the next Item almost immediately.
+    if re.search(r"item\s+\d+[a-z]?\s*\.", body[:400], re.IGNORECASE):
+        score -= 5
+
+    # A heading quoted inside a sentence ("... found in 'Management's Discussion...'")
+    # is a cross-reference, not the section itself.
+    before = text[max(0, match.start() - 80):match.start()].rstrip()
+    if before.endswith(('"', "“", "”", "'")):
+        score -= 4
+
+    if len(body) >= 2000:
+        score += 2
+
+    hits = sum(1 for signal in SECTION_SIGNALS[section] if signal in window)
+    score += min(hits, 3) * 2
+
+    # In a 10-Q, risk factors belong to Part II rather than Part I.
+    if section == "risk_factors" and form_type == "10-Q":
+        before = text[max(0, match.start() - 1500):match.start()].lower()
+        if "part ii" in before:
+            score += 3
+
+    # The first 5% of a filing is usually the cover page and table of contents.
+    if match.start() < len(text) * 0.05:
+        score -= 2
+
+    return score
+
+
+def _extract_filing_section(text, form_type, section, max_chars):
+    """Pick the best heading match and return its body; None when not found."""
+    pattern = re.compile(FILING_SECTIONS[(form_type, section)], re.IGNORECASE)
+    ending = SECTION_ENDINGS.get((form_type, section))
+    candidates = []
+
+    for match in pattern.finditer(text):
+        if not _is_heading_context(text, match.start()):
+            continue
+
+        natural_end = len(text)
+        found_end = False
+        if ending:
+            for end_match in re.finditer(ending, text[match.end():], re.IGNORECASE):
+                pos = match.end() + end_match.start()
+                if _is_heading_context(text, pos):
+                    natural_end = pos
+                    found_end = True
+                    break
+        if not found_end and not ending:
+            next_heading = _NEXT_ITEM_HEADING.search(text, match.end())
+            if next_heading:
+                natural_end = next_heading.start()
+
+        end = min(natural_end, match.start() + max_chars)
+        if end - match.start() < 200:
+            continue
+
+        candidates.append({
+            "section_title": match.group(0).strip(),
+            "text": text[match.start():end].strip(),
+            "char_range": [match.start(), end],
+            "truncated": natural_end > end,
+            "score": _score_candidate(text, match, end, form_type, section),
+        })
+
+    if not candidates:
+        return None
+
+    candidates.sort(
+        key=lambda item: (item["score"], item["char_range"][1] - item["char_range"][0]),
+        reverse=True,
+    )
+    best = candidates[0]
+    best["confidence"] = "high" if best["score"] >= 6 else "medium" if best["score"] >= 3 else "low"
+    best["candidates"] = [
+        {"title": item["section_title"], "score": item["score"],
+         "start": item["char_range"][0]}
+        for item in candidates[:3]
+    ]
+    return best
 
 
 class DataUnavailable(Exception):
@@ -94,6 +268,9 @@ class ToolClient:
         self.demo = bool(demo)
         self._info_cache = {}
         self._info_retrieved = {}
+        self._symbol = None
+        # First successful fetch of each evidence tool, kept for local tools.
+        self._evidence = {}
 
     def _ticker(self, symbol):
         if self._factory is None:
@@ -131,7 +308,15 @@ class ToolClient:
             errors = list(Draft202012Validator(SPECS[name]["parameters"]).iter_errors(arguments))
             if errors:
                 return self._error(result, "INVALID_ARGUMENTS", "参数不符合 tool_specs.json；请检查必填项、类型、范围和额外参数。")
+            if name in LOCAL_TOOLS:
+                # Computed from this run's evidence: no ticker, no run folder.
+                stage = "storage"
+                return self._local(name, arguments, result)
             company = resolve_company(arguments["symbol"])
+            if company["course_symbol"] != self._symbol:
+                # One client may serve several companies in a single process; the
+                # ratios must never be computed from the previous company's data.
+                self._evidence = {}
             arguments = dict(arguments)
             if "periods" in arguments:
                 # JSON Schema also accepts 2.0 as an integer; Python slicing needs int.
@@ -158,10 +343,20 @@ class ToolClient:
                 "get_company_profile": self._profile,
                 "get_financial_statements": self._financials,
                 "get_sec_filings": self._sec_filings,
+                "get_filing_section": self._filing_section,
             }
             data, sources, warnings, partial = handlers[name](ticker, arguments, context)
             result.update(data=data, sources=sources, warnings=warnings,
                           status="partial" if partial else "ok")
+            self._symbol = company["course_symbol"]
+            if name in EVIDENCE_TOOLS:
+                # First fetch wins: the pipeline fetches with the planner's range
+                # before the model runs, so a later model call cannot move it.
+                self._evidence.setdefault(name, {
+                    "tool": name, "status": result["status"],
+                    "symbol": result["symbol"], "data": data,
+                    "sources": sources, "warnings": warnings,
+                })
             if self.demo:
                 result["warnings"].insert(0, "完全虚构的教学数据；不能用于任何真实公司的研究结论。")
             for source in sources:
@@ -186,6 +381,37 @@ class ToolClient:
         except Exception as exc:
             # Do not leak provider request URLs, cookies, credentials or arbitrary exception text.
             return self._error(result, "UPSTREAM_ERROR", f"工具执行失败（{type(exc).__name__}），未生成研究结论。", retryable=True)
+
+    def _local(self, name, arguments, result):
+        """Compute ratios from this run's first statement/profile envelopes.
+
+        The range is not an argument: the statements were fetched by the pipeline
+        with the planner's frequency and period count, and that envelope is what
+        this handler reads.
+        """
+        requested = arguments.get("symbol")
+        if requested and self._symbol and requested != self._symbol:
+            return self._error(
+                result, "INVALID_ARGUMENTS",
+                "该工具只针对本轮运行的公司；symbol 由流水线确定，不能指定其他公司。",
+            )
+        envelopes = [self._evidence[key] for key in EVIDENCE_TOOLS
+                     if key in self._evidence]
+        derived = derive_metrics(envelopes)
+        result.update(symbol=self._symbol, data=derived, warnings=list(derived["warnings"]),
+                      data_kind="computed_from_evidence")
+        if derived["status"] == "unavailable":
+            # Keep the block (it carries the warning) instead of nulling data.
+            result.update(status="error", error={
+                "code": "NO_DATA",
+                "message": "本轮还没有可用的财务报表证据，无法计算派生指标。",
+                "retryable": False,
+            })
+            return json_safe(result)
+        source = save_derived(derived, self.output_dir, self._symbol)
+        result.update(status=derived["status"], sources=[source],
+                      artifacts=[source["raw_path"]], error=None)
+        return json_safe(result)
 
     @staticmethod
     def _error(result, code, message, retryable=False):
@@ -415,9 +641,7 @@ class ToolClient:
                     with urllib.request.urlopen(req, timeout=15) as resp:
                         html_bytes = resp.read(300_000)
                     raw_html = html_bytes.decode("utf-8", errors="ignore")
-                    clean_text = re.sub(r"<[^>]+>", " ", raw_html)
-                    clean_text = re.sub(r"\s+", " ", clean_text).strip()
-                    excerpt = clean_text[:6000]
+                    excerpt = _clean_filing_html(raw_html)[:6000]
 
                     doc_source = self._source(
                         context,
@@ -446,6 +670,89 @@ class ToolClient:
             "filings": filings_out,
         }
         return data, sources, warnings, partial
+
+    def _filing_section(self, ticker, args, context):
+        """Return one section of the latest filing, with its official URL."""
+        import urllib.request
+
+        symbol = context["company"]["yahoo_symbol"]
+        form_type = args["form_type"]
+        section = args["section"]
+        max_chars = int(args.get("max_chars") or 12000)
+
+        raw_filings = getattr(ticker, "sec_filings", None)
+        if not raw_filings:
+            raise DataUnavailable(f"{symbol} 未返回 SEC 申报记录。")
+        matched = [item for item in raw_filings
+                   if isinstance(item, dict)
+                   and item.get("type") in (form_type, f"{form_type}/A")]
+        if not matched:
+            raise DataUnavailable(f"{symbol} 没有 {form_type} 申报记录。")
+        item = matched[0]
+        actual_form = item.get("type") or form_type
+        url = ((item.get("exhibits") or {}).get(actual_form)
+               or (item.get("exhibits") or {}).get(form_type)
+               or item.get("edgarUrl"))
+        if not (url and url.startswith("http")):
+            raise DataUnavailable(f"{form_type} 申报没有可下载的原文链接。")
+
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "HKU-ELEC7082-ResearchAgent student@connect.hku.hk",
+                     "Accept-Encoding": "identity"},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            raw = response.read(15_000_001)
+        download_truncated = len(raw) > 15_000_000
+        raw_html = raw[:15_000_000].decode("utf-8", errors="ignore")
+        located = _extract_filing_section(
+            _clean_filing_html(raw_html), form_type, section, max_chars,
+        )
+        if located is None:
+            raise DataUnavailable(
+                f"未能在最新 {form_type} 中定位 {section} 章节；"
+                "可改用 get_sec_filings 查看申报目录，或在分析中说明该章节不可用。"
+            )
+
+        warnings = ["章节文本由申报原文按标题定位并截取，不是整份文件；"
+                    "引用时保留 filing_date 与章节标题。"]
+        if located["truncated"]:
+            warnings.append(f"章节文本已截断到 {max_chars} 字符，只覆盖章节开头。")
+        if download_truncated:
+            warnings.append("申报原文超过下载上限，已截断；章节可能不完整。")
+        if located["confidence"] == "low":
+            warnings.append(
+                f"章节 `{located['section_title']}` 的定位置信度较低；"
+                "引用前请核对候选标题与原文范围。"
+            )
+
+        filing_date = str(item.get("date")) if item.get("date") else None
+        source = self._source(context, f"sec_{form_type}_{section}", url, {
+            "url": url,
+            "filing_date": filing_date,
+            "section": section,
+            "section_title": located["section_title"],
+            "char_range": located["char_range"],
+            "confidence": located["confidence"],
+            "candidates": located["candidates"],
+            "text": located["text"],
+        })
+        data = {
+            "symbol": context["company"]["course_symbol"],
+            "form_type": actual_form,
+            "section": section,
+            "section_title": located["section_title"],
+            "filing_date": filing_date,
+            "report_date": str(item.get("reportDate")) if item.get("reportDate") else None,
+            "url": url,
+            "text": located["text"],
+            "char_range": located["char_range"],
+            "truncated": located["truncated"] or download_truncated,
+            "confidence": located["confidence"],
+            "source_id": source["source_id"],
+        }
+        return data, [source], warnings, False
+
 
 if __name__ == "__main__":
     print(json.dumps(TOOL_SPECS, ensure_ascii=False, indent=2))
