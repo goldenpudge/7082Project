@@ -85,7 +85,7 @@ def derive_metrics(envelopes):
         "inputs": [],
     }
     if financials is None:
-        derived["warnings"].append("没有可用的财务报表证据，派生指标未计算。")
+        derived["warnings"].append("No usable financial statement evidence; derived metrics were not computed.")
         return derived
 
     data = financials["data"]
@@ -103,7 +103,7 @@ def derive_metrics(envelopes):
         values = slot.get("values") or {}
         currencies = {currency for currency in slot.get("currencies") or set() if currency}
         if len(currencies) > 1:
-            derived["warnings"].append(f"派生指标跳过 {end}：三张报表的币种不一致。")
+            derived["warnings"].append(f"Derived metrics skipped {end}: the three statements do not share one currency.")
             continue
         metrics, not_computable = {}, []
         for name, numerator_key, denominator_key, kind in _RATIOS:
@@ -167,7 +167,7 @@ def derive_metrics(envelopes):
 
     derived["status"] = "ok" if derived["periods"] else "partial"
     if not derived["periods"]:
-        derived["warnings"].append("报表期间未对齐，未能计算任何派生指标。")
+        derived["warnings"].append("Statement periods did not align; no derived metrics could be computed.")
     return derived
 
 

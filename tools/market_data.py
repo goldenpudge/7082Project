@@ -121,10 +121,10 @@ def get_price(symbol, start, end, output_root=None):
         "library_version": yf.__version__,
         "pandas_version": pd.__version__,
         "warnings": [
-            "实际交易日范围以摘要为准；未填补休市日或缺失交易日。",
-            "若请求包含尚未收市的交易日，最后一根日线可能尚未完成。",
-            "复权序列是供应商口径；后续财报与文字稿需独立采集。",
-        ] + ([] if metadata.get("currency") else ["源数据未提供币种，摘要保留 null。"]),
+            "The actual trading-day range follows the summary; holidays and missing trading days are not filled.",
+            "If the request includes a session that has not closed yet, the last daily bar may be incomplete.",
+            "Adjusted series follow the vendor's convention; statements and transcripts must be collected separately.",
+        ] + ([] if metadata.get("currency") else ["The source did not provide a currency; the summary keeps it as null."]),
     }
     return save_evidence(table, summary, source, output_root or ROOT / "data")
 
@@ -139,7 +139,7 @@ def run_demo(output_root=None):
         "source_id": "DEMO-PRICE-1", "kind": "SYNTHETIC_TEACHING_DATA",
         "yahoo_symbol": "DEMO_NOT_A_COMPANY", "currency": "DEMO_UNIT",
         "source_url": None, "retrieved_at_utc": None,
-        "warning": "虚构教学数据，未联网，不能写入公司报告。",
+        "warning": "Synthetic teaching data; no network access was used, and it must not be written into a company report.",
     }
     return save_evidence(table, summarize_prices(table), source, output_root or ROOT / "data")
 
