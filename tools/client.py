@@ -286,7 +286,7 @@ class ToolClient:
         if symbol not in self._info_cache:
             info = ticker.get_info()
             if not isinstance(info, dict) or not info:
-                raise DataUnavailable("Yahoo 未返回公司概况。")
+                raise DataUnavailable("Yahoo returned no company profile.")
             self._info_cache[symbol] = info
             self._info_retrieved[symbol] = datetime.now(timezone.utc).isoformat()
         return self._info_cache[symbol]
@@ -304,10 +304,10 @@ class ToolClient:
         context = None
         try:
             if name not in SPECS:
-                return self._error(result, "UNKNOWN_TOOL", "工具名称不在允许清单中。")
+                return self._error(result, "UNKNOWN_TOOL", "The tool name is not on the allow list.")
             errors = list(Draft202012Validator(SPECS[name]["parameters"]).iter_errors(arguments))
             if errors:
-                return self._error(result, "INVALID_ARGUMENTS", "参数不符合 tool_specs.json；请检查必填项、类型、范围和额外参数。")
+                return self._error(result, "INVALID_ARGUMENTS", "Arguments do not match tool_specs.json; check required fields, types, ranges and extra parameters.")
             if name in LOCAL_TOOLS:
                 # Computed from this run's evidence: no ticker, no run folder.
                 stage = "storage"
@@ -327,9 +327,9 @@ class ToolClient:
                 start = date.fromisoformat(arguments["start"])
                 end = date.fromisoformat(arguments["end"])
                 if start >= end:
-                    raise ValueError("start 必须早于 end；end 不包含在结果中。")
+                    raise ValueError("start must be earlier than end; end is excluded from the result.")
                 if (end - start).days > 3660:
-                    raise ValueError("本工具单次行情区间最多 3660 天。")
+                    raise ValueError("One price-history request covers at most 3660 days.")
             stage = "provider"
             ticker = self._ticker(company["yahoo_symbol"])
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + uuid.uuid4().hex[:8]
@@ -358,7 +358,7 @@ class ToolClient:
                     "sources": sources, "warnings": warnings,
                 })
             if self.demo:
-                result["warnings"].insert(0, "完全虚构的教学数据；不能用于任何真实公司的研究结论。")
+                result["warnings"].insert(0, "Entirely synthetic teaching data; it must not be used for conclusions about any real company.")
             for source in sources:
                 result["artifacts"].append(source["raw_path"])
             stage = "storage"
@@ -369,18 +369,18 @@ class ToolClient:
         except (ValueError, TypeError) as exc:
             if stage == "validation":
                 return self._error(result, "INVALID_ARGUMENTS", str(exc))
-            return self._error(result, "INVALID_PROVIDER_DATA", "供应商返回的数据无法可靠解析。")
+            return self._error(result, "INVALID_PROVIDER_DATA", "The provider's response could not be parsed reliably.")
         except DataUnavailable as exc:
             return self._error(result, "NO_DATA", str(exc))
         except EvidenceStorageError:
-            return self._error(result, "STORAGE_ERROR", "无法保存证据文件，请检查输出目录。")
+            return self._error(result, "STORAGE_ERROR", "Could not save the evidence file; check the output directory.")
         except OSError:
             if stage == "storage":
-                return self._error(result, "STORAGE_ERROR", "无法保存证据文件，请检查输出目录。")
-            return self._error(result, "UPSTREAM_ERROR", "数据源请求失败，请检查网络或稍后重试。", retryable=True)
+                return self._error(result, "STORAGE_ERROR", "Could not save the evidence file; check the output directory.")
+            return self._error(result, "UPSTREAM_ERROR", "The data-source request failed; check the network or retry later.", retryable=True)
         except Exception as exc:
             # Do not leak provider request URLs, cookies, credentials or arbitrary exception text.
-            return self._error(result, "UPSTREAM_ERROR", f"工具执行失败（{type(exc).__name__}），未生成研究结论。", retryable=True)
+            return self._error(result, "UPSTREAM_ERROR", f"The tool failed ({type(exc).__name__}); no research conclusion was produced.", retryable=True)
 
     def _local(self, name, arguments, result):
         """Compute ratios from this run's first statement/profile envelopes.
@@ -393,7 +393,7 @@ class ToolClient:
         if requested and self._symbol and requested != self._symbol:
             return self._error(
                 result, "INVALID_ARGUMENTS",
-                "该工具只针对本轮运行的公司；symbol 由流水线确定，不能指定其他公司。",
+                "This tool only serves the company of the current run; the pipeline fixes symbol, so no other company may be specified.",
             )
         envelopes = [self._evidence[key] for key in EVIDENCE_TOOLS
                      if key in self._evidence]
@@ -404,7 +404,7 @@ class ToolClient:
             # Keep the block (it carries the warning) instead of nulling data.
             result.update(status="error", error={
                 "code": "NO_DATA",
-                "message": "本轮还没有可用的财务报表证据，无法计算派生指标。",
+                "message": "No usable financial statement evidence has been collected in this run, so derived metrics cannot be computed.",
                 "retryable": False,
             })
             return json_safe(result)
@@ -456,20 +456,20 @@ class ToolClient:
                                auto_adjust=False, actions=True, keepna=True,
                                timeout=20, raise_errors=True)
         if table is None or table.empty:
-            raise DataUnavailable("行情为空，不能把空数据解释为 0% 涨跌。")
+            raise DataUnavailable("The price history is empty; an empty result must not be read as a 0% move.")
         summary = summarize_prices(table)
         dates = table.index.date
         if (dates < date.fromisoformat(args["start"])).any() or (dates >= date.fromisoformat(args["end"])).any():
             raise ValueError("Provider returned prices outside the requested interval")
-        warnings = ["Close 已反映拆股，Adj Close 还包含分红调整；成交量单位为股。",
-                    "没有填补缺失交易日；若包含尚未收市的交易日，末根日线可能未完成。"]
+        warnings = ["Close is split-adjusted and Adj Close also reflects dividend adjustments; volume is in shares.",
+                    "Missing trading days are not filled; if the window includes a session that has not closed yet, the last daily bar may be incomplete."]
         try:
             metadata = ticker.get_history_metadata() or {}
         except Exception:
             metadata = {}
         currency = metadata.get("currency")
         if not currency:
-            warnings.append("Yahoo 未提供报价币种，currency 保留 null。")
+            warnings.append("Yahoo did not provide a quote currency; currency is kept as null.")
         source = self._source(context, "price_history",
                               f"https://finance.yahoo.com/quote/{context['company']['yahoo_symbol']}/history/",
                               table.sort_index(), table=True,
@@ -501,22 +501,22 @@ class ToolClient:
         data.update(source_id=source["source_id"],
                     snapshot_at_utc=source["retrieved_at_utc"],
                     historical_as_of_supported=False)
-        warnings = ["这是当前抓取快照；不是历史时点数据，也不代表估值合理性判断。",
-                    "trailing/forward PE 保留供应商字段定义；缺失指标保留 null。"]
+        warnings = ["This is a current snapshot, not point-in-time history, and it says nothing about whether the valuation is reasonable.",
+                    "trailing/forward PE keep the vendor's field definitions; missing metrics are kept as null."]
         missing = [key for key in ("company_name", "quote_currency") if not data[key]]
         if missing:
-            warnings.append("概况缺少关键字段：" + ", ".join(missing))
+            warnings.append("Profile is missing key fields: " + ", ".join(missing))
         return data, [source], warnings, bool(missing)
 
     def _financials(self, ticker, args, context):
         symbol = context["company"]["yahoo_symbol"]
         freq = "yearly" if args["frequency"] == "annual" else "quarterly"
         warnings = [
-            "Yahoo 财务表是供应商当前版本，可能包含重述；不支持历史 as-of 过滤。",
-            "period_end 来自供应商列标签，仍需与原始财报核对精确财政期间。",
-            "期间开始日、披露日及财政季度名称未在此接口中可靠提供，因此保留 null；须用 SEC/IR 原文补齐。",
-            "现金流量表的季度口径仍须对照原始财报核验；未自动将累计值换算成单季度。",
-            "金额保持供应商基础货币单位，未除以百万；EPS 单位为报表币种/股。CapEx 保留原符号。",
+            "Yahoo statements are the vendor's current version and may include restatements; historical as-of filtering is not supported.",
+            "period_end comes from vendor column labels and still needs to be checked against the original filing for the exact fiscal period.",
+            "Period start, filing date and fiscal-quarter names are not reliably provided by this interface, so they are kept as null; fill them from the SEC/IR original.",
+            "Quarterly cash-flow figures still need to be verified against the original filing; accumulated values are not converted into single quarters automatically.",
+            "Amounts stay in the vendor's base currency unit and are not divided by millions; EPS is in reporting currency per share. CapEx keeps its original sign.",
         ]
         sources = []
         try:
@@ -538,7 +538,7 @@ class ToolClient:
             currency = None
         partial = not bool(currency)
         if not currency:
-            warnings.append("未获取报表币种；保留 null，不能用报价币种代替报表币种。")
+            warnings.append("No reporting currency was retrieved; it is kept as null, and the quote currency cannot stand in for it.")
         statements = {}
         available = 0
         for statement, (method, metrics) in STATEMENTS.items():
@@ -579,19 +579,19 @@ class ToolClient:
                 available += 1
                 if missing:
                     partial = True
-                    warnings.append(f"{statement} 部分期间缺失指标：" + ", ".join(sorted(missing)))
+                    warnings.append(f"{statement} is missing metrics in some periods: " + ", ".join(sorted(missing)))
                 if len(periods) < args["periods"]:
                     partial = True
-                    warnings.append(f"{statement} 仅返回 {len(periods)} 个期间，少于请求的 {args['periods']} 个。")
+                    warnings.append(f"{statement} returned {len(periods)} periods, fewer than the {args['periods']} requested.")
             except EvidenceStorageError:
                 raise
             except Exception as exc:
                 partial = True
                 statements[statement] = {"status": "unavailable", "periods": [],
                                           "error_type": type(exc).__name__}
-                warnings.append(f"{statement} 未获取可用数据；其他已取得的报表继续保留。")
+                warnings.append(f"{statement} returned no usable data; the other statements that were retrieved are kept.")
         if not available:
-            raise DataUnavailable("三张财务表均没有可用的目标指标。")
+            raise DataUnavailable("None of the three statements returned usable target metrics.")
         return {"frequency": args["frequency"], "requested_periods": args["periods"],
                 "financial_currency": currency, "historical_as_of_supported": False,
                 "statements": statements}, sources, warnings, partial
@@ -605,7 +605,7 @@ class ToolClient:
 
         raw_filings = getattr(ticker, "sec_filings", None)
         if not raw_filings:
-            raise DataUnavailable(f"{symbol} 未返回 SEC 申报记录。")
+            raise DataUnavailable(f"{symbol} returned no SEC filing records.")
 
         target_forms = {"10-K", "10-Q"} if form_filter == "ALL" else {form_filter}
         matched = [
@@ -614,7 +614,7 @@ class ToolClient:
         ][:limit]
 
         if not matched:
-            raise DataUnavailable(f"{symbol} 没有符合条件（{form_filter}）的 SEC 10-K/10-Q 申报记录。")
+            raise DataUnavailable(f"{symbol} has no SEC 10-K/10-Q filings matching {form_filter}.")
 
         index_source = self._source(
             context,
@@ -652,7 +652,7 @@ class ToolClient:
                     sources.append(doc_source)
                 except Exception:
                     partial = True
-                    warnings.append(f"最新 {item.get('type')} 原文正文抓取失败，仅保留申报元数据与链接。")
+                    warnings.append(f"The full text of the latest {item.get('type')} could not be downloaded; only filing metadata and the link are kept.")
 
             filings_out.append({
                 "form_type": item.get("type"),
@@ -682,19 +682,19 @@ class ToolClient:
 
         raw_filings = getattr(ticker, "sec_filings", None)
         if not raw_filings:
-            raise DataUnavailable(f"{symbol} 未返回 SEC 申报记录。")
+            raise DataUnavailable(f"{symbol} returned no SEC filing records.")
         matched = [item for item in raw_filings
                    if isinstance(item, dict)
                    and item.get("type") in (form_type, f"{form_type}/A")]
         if not matched:
-            raise DataUnavailable(f"{symbol} 没有 {form_type} 申报记录。")
+            raise DataUnavailable(f"{symbol} has no {form_type} filings.")
         item = matched[0]
         actual_form = item.get("type") or form_type
         url = ((item.get("exhibits") or {}).get(actual_form)
                or (item.get("exhibits") or {}).get(form_type)
                or item.get("edgarUrl"))
         if not (url and url.startswith("http")):
-            raise DataUnavailable(f"{form_type} 申报没有可下载的原文链接。")
+            raise DataUnavailable(f"The {form_type} filing has no downloadable original document link.")
 
         request = urllib.request.Request(
             url,
@@ -710,20 +710,20 @@ class ToolClient:
         )
         if located is None:
             raise DataUnavailable(
-                f"未能在最新 {form_type} 中定位 {section} 章节；"
-                "可改用 get_sec_filings 查看申报目录，或在分析中说明该章节不可用。"
+                f"Could not locate the {section} section in the latest {form_type}; "
+                "use get_sec_filings to inspect the filing index, or state in the analysis that this section is unavailable."
             )
 
-        warnings = ["章节文本由申报原文按标题定位并截取，不是整份文件；"
-                    "引用时保留 filing_date 与章节标题。"]
+        warnings = ["The section text is located by heading and cut from the filing original; it is not the whole document. "
+                    "Keep filing_date and the section title when citing it."]
         if located["truncated"]:
-            warnings.append(f"章节文本已截断到 {max_chars} 字符，只覆盖章节开头。")
+            warnings.append(f"The section text was truncated to {max_chars} characters and covers only the start of the section.")
         if download_truncated:
-            warnings.append("申报原文超过下载上限，已截断；章节可能不完整。")
+            warnings.append("The filing original exceeded the download limit and was truncated; the section may be incomplete.")
         if located["confidence"] == "low":
             warnings.append(
-                f"章节 `{located['section_title']}` 的定位置信度较低；"
-                "引用前请核对候选标题与原文范围。"
+                f"The location of section `{located['section_title']}` is low confidence; "
+                "check the candidate headings and the source range before citing it."
             )
 
         filing_date = str(item.get("date")) if item.get("date") else None
