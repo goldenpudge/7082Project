@@ -45,6 +45,9 @@ def main():
             failures += 1
             continue
         print(f"{symbol}: {state['report_path']}")
+        if state.get("verify_blocking"):
+            print(f"  NEEDS REVIEW: {len(state['verify_blocking'])} unresolved check(s).", file=sys.stderr)
+            failures += 1
         print(f"  data={('demo' if demo else 'live')} "
               f"sources={len(state['sources'])} warnings={len(state['warnings'])} "
               f"periods={state['plan']['periods']} frequency={state['plan']['frequency']}")
