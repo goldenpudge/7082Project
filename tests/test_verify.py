@@ -5,6 +5,8 @@ import unittest
 from agent.verify import (
     _TOKEN,
     _candidate,
+    _check_numbers,
+    _mask_window_labels,
     build_metric_index,
     check_finding_citations,
     collect_evidence_numbers,
@@ -155,9 +157,37 @@ class CitationBindingTests(unittest.TestCase):
             check_finding_citations(report, self.FINDINGS, values=values), [],
         )
 
+    def test_citation_without_a_figure_is_ignored(self):
+        report = "The demand backdrop improved through the year [F1]."
+        self.assertEqual(check_finding_citations(report, self.FINDINGS), [])
+
     def test_table_rows_are_not_treated_as_sentences(self):
         report = "| Revenue | 478.834 billion [F1] |"
         self.assertEqual(check_finding_citations(report, self.FINDINGS), [])
+
+
+class WindowLabelTests(unittest.TestCase):
+    def test_table_header_windows_are_not_money_claims(self):
+        report = ("| Window | 1M | 3M |\n|---|---:|---:|\n"
+                  "| 1M | -0.97% | -8.89% |\n| 3M | 8.18% | -14.03% |")
+        self.assertEqual(
+            _check_numbers(_mask_window_labels(report), [-0.97, -8.89, 8.18, -14.03]),
+            [],
+        )
+
+    def test_prose_list_of_window_labels_is_masked(self):
+        masked = _mask_window_labels("periods 1M, 3M, 6M, 12M and YTD to 2026-12-04")
+        self.assertNotIn("1M", masked)
+        self.assertIn("2026-12-04", masked)
+
+    def test_currency_amount_is_still_checked(self):
+        problems = _check_numbers(_mask_window_labels("Debt fell to $1M from $2M."), [])
+        self.assertEqual(len(problems), 2)
+
+    def test_warning_snippet_is_single_line(self):
+        problems = _check_numbers("| 1M |\n| 1234 |", [])
+        self.assertTrue(problems)
+        self.assertFalse(any("\n" in problem for problem in problems))
 
 
 if __name__ == "__main__":

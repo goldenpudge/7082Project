@@ -5,6 +5,7 @@ Workflow entry point:
     result = client.call_tool('get_company_profile', {'symbol': 'AAPL'})
 """
 
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from html import unescape
 import hashlib
@@ -18,17 +19,68 @@ from jsonschema import Draft202012Validator
 import pandas as pd
 
 from paths import ROOT
-from tools.derived import derive_market, derive_metrics, save_derived
+from tools.derived import (
+    FINDING_SPECS,
+    FindingSpec,
+    assemble,
+    derive_financial,
+    derive_market,
+    event_patch,
+    finding_limit,
+    lookup_metric,
+    merge_derived,
+    relative_patch,
+    save_derived,
+)
 from tools.market_data import resolve_company, summarize_prices
 
 SCHEMA_VERSION = "0.2"
 TOOL_SPECS = json.loads((ROOT / "tool_specs.json").read_text(encoding="utf-8"))
 SPECS = {spec["name"]: spec for spec in TOOL_SPECS}
 
-# These tools compute from evidence already fetched in this run, so they are
-# dispatched before a ticker is created or a provider run folder is opened.
-LOCAL_TOOLS = {"compute_derived_metrics"}
-EVIDENCE_TOOLS = ("get_financial_statements", "get_company_profile", "get_price_history")
+# One registry for every tool. Each entry answers four independent questions:
+# does it need a ticker, is its result kept for later tools, must the pipeline
+# compute it, and does it take a validated date range. Every flag defaults to
+# False, so a new tool opts into only what it actually needs.
+@dataclass(frozen=True)
+class ToolEntry:
+    handler: str                 # method name on ToolClient
+    provider: bool = False       # needs a ticker and a provider run folder
+    evidence: bool = False       # keep the result in _evidence for later tools
+    compute: bool = False        # the pipeline computes it after the prefetch
+    date_range: bool = False     # validate start/end before any request
+
+
+TOOL_ENTRIES = {
+    "get_company_profile": ToolEntry("_profile", provider=True, evidence=True),
+    "get_financial_statements": ToolEntry("_financials", provider=True, evidence=True),
+    "get_price_history": ToolEntry("_price", provider=True, evidence=True, date_range=True),
+    "get_sec_filings": ToolEntry("_sec_filings", provider=True, evidence=True),
+    "get_filing_section": ToolEntry("_filing_section", provider=True),
+    "compute_financial_metrics": ToolEntry("_compute_financial", compute=True),
+    "compute_market_metrics": ToolEntry("_compute_market", compute=True),
+    "compute_relative_performance": ToolEntry(
+        "_compute_relative", provider=True, compute=True, date_range=True),
+    "compute_event_windows": ToolEntry("_compute_events", provider=True, compute=True),
+}
+
+COMPUTE_TOOLS = tuple(name for name, entry in TOOL_ENTRIES.items() if entry.compute)
+
+# One SPDR sector ETF per provider sector label. A single, transparent benchmark
+# keeps the comparison reproducible; it is an arithmetic difference, not a model.
+SECTOR_ETFS = {
+    "Technology": "XLK",
+    "Financial Services": "XLF",
+    "Healthcare": "XLV",
+    "Consumer Cyclical": "XLY",
+    "Consumer Defensive": "XLP",
+    "Industrials": "XLI",
+    "Energy": "XLE",
+    "Utilities": "XLU",
+    "Basic Materials": "XLB",
+    "Real Estate": "XLRE",
+    "Communication Services": "XLC",
+}
 
 # (stable metric name, provider row candidates, unit type)
 STATEMENTS = {
@@ -271,6 +323,11 @@ class ToolClient:
         self._symbol = None
         # First successful fetch of each evidence tool, kept for local tools.
         self._evidence = {}
+        # The bars behind the first price fetch, used to attach filing events.
+        self._price_table = None
+        # Resolved once so a typo in TOOL_ENTRIES fails at construction time.
+        self._handlers = {name: getattr(self, entry.handler)
+                          for name, entry in TOOL_ENTRIES.items()}
 
     def _ticker(self, symbol):
         if self._factory is None:
@@ -303,27 +360,36 @@ class ToolClient:
         stage = "validation"
         context = None
         try:
-            if name not in SPECS:
+            entry = TOOL_ENTRIES.get(name)
+            if name not in SPECS or entry is None:
                 return self._error(result, "UNKNOWN_TOOL", "The tool name is not on the allow list.")
             errors = list(Draft202012Validator(SPECS[name]["parameters"]).iter_errors(arguments))
             if errors:
                 return self._error(result, "INVALID_ARGUMENTS", "Arguments do not match tool_specs.json; check required fields, types, ranges and extra parameters.")
-            if name in LOCAL_TOOLS:
+            if not entry.provider:
                 # Computed from this run's evidence: no ticker, no run folder.
                 stage = "storage"
-                return self._local(name, arguments, result)
+                data, sources, warnings, partial, error = self._handlers[name](
+                    None, arguments, None)
+                result.update(symbol=self._symbol, data=data, sources=sources,
+                              warnings=warnings, error=error,
+                              data_kind="computed_from_evidence",
+                              status="error" if error else ("partial" if partial else "ok"))
+                result["artifacts"].extend(source["raw_path"] for source in sources)
+                return json_safe(result)
             company = resolve_company(arguments["symbol"])
             if company["course_symbol"] != self._symbol:
                 # One client may serve several companies in a single process; the
                 # ratios must never be computed from the previous company's data.
                 self._evidence = {}
+                self._price_table = None
             arguments = dict(arguments)
             if "periods" in arguments:
                 # JSON Schema also accepts 2.0 as an integer; Python slicing needs int.
                 arguments["periods"] = int(arguments["periods"])
             result["symbol"] = company["course_symbol"]
             # Validate dates before making any provider request or creating a run folder.
-            if name == "get_price_history":
+            if entry.date_range:
                 start = date.fromisoformat(arguments["start"])
                 end = date.fromisoformat(arguments["end"])
                 if start >= end:
@@ -338,18 +404,13 @@ class ToolClient:
                 "retrieved_at_utc": datetime.now(timezone.utc).isoformat(),
                 "company": company,
             }
-            handlers = {
-                "get_price_history": self._price,
-                "get_company_profile": self._profile,
-                "get_financial_statements": self._financials,
-                "get_sec_filings": self._sec_filings,
-                "get_filing_section": self._filing_section,
-            }
-            data, sources, warnings, partial = handlers[name](ticker, arguments, context)
-            result.update(data=data, sources=sources, warnings=warnings,
-                          status="partial" if partial else "ok")
+            data, sources, warnings, partial, *extra = self._handlers[name](
+                ticker, arguments, context)
+            error = extra[0] if extra else None
+            result.update(data=data, sources=sources, warnings=warnings, error=error,
+                          status="error" if error else ("partial" if partial else "ok"))
             self._symbol = company["course_symbol"]
-            if name in EVIDENCE_TOOLS:
+            if entry.evidence:
                 # First fetch wins: the pipeline fetches with the planner's range
                 # before the model runs, so a later model call cannot move it.
                 self._evidence.setdefault(name, {
@@ -382,36 +443,67 @@ class ToolClient:
             # Do not leak provider request URLs, cookies, credentials or arbitrary exception text.
             return self._error(result, "UPSTREAM_ERROR", f"The tool failed ({type(exc).__name__}); no research conclusion was produced.", retryable=True)
 
-    def _local(self, name, arguments, result):
-        """Compute ratios from this run's first statement/profile envelopes.
+    def _compute_financial(self, ticker, arguments, context):
+        """Statement periods and ratios, from the mandatory statement evidence.
 
         The range is not an argument: the statements were fetched by the pipeline
         with the planner's frequency and period count, and that envelope is what
-        this handler reads.
+        this handler reads. The result is a patch that the pipeline merges into
+        the run's derived block.
         """
         requested = arguments.get("symbol")
         if requested and self._symbol and requested != self._symbol:
-            return self._error(
-                result, "INVALID_ARGUMENTS",
-                "This tool only serves the company of the current run; the pipeline fixes symbol, so no other company may be specified.",
-            )
-        envelopes = [self._evidence[key] for key in EVIDENCE_TOOLS
-                     if key in self._evidence]
-        derived = derive_metrics(envelopes)
-        result.update(symbol=self._symbol, data=derived, warnings=list(derived["warnings"]),
-                      data_kind="computed_from_evidence")
-        if derived["status"] == "unavailable":
-            # Keep the block (it carries the warning) instead of nulling data.
-            result.update(status="error", error={
-                "code": "NO_DATA",
-                "message": "No usable financial statement evidence has been collected in this run, so derived metrics cannot be computed.",
+            return None, [], [], False, {
+                "code": "INVALID_ARGUMENTS",
+                "message": "This tool only serves the company of the current run; the pipeline fixes symbol, so no other company may be specified.",
                 "retryable": False,
-            })
-            return json_safe(result)
-        source = save_derived(derived, self.output_dir, self._symbol)
-        result.update(status=derived["status"], sources=[source],
-                      artifacts=[source["raw_path"]], error=None)
-        return json_safe(result)
+            }
+        financial = derive_financial(list(self._evidence.values()))
+        warnings = list(financial["warnings"])
+        if financial["status"] == "unavailable":
+            # Keep the block (it carries the warning) instead of nulling data.
+            return financial, [], warnings, False, {
+                "code": "NO_DATA",
+                "message": "No usable financial statement evidence has been collected in this run, so financial metrics cannot be computed.",
+                "retryable": False,
+            }
+        sources = []
+        if self._symbol:
+            sources.append(save_derived(financial, self.output_dir, self._symbol, "derived_financial"))
+        return financial, sources, warnings, financial["status"] == "partial", None
+
+    def _compute_market(self, ticker, arguments, context):
+        """Price-derived aggregates from the mandatory price evidence.
+
+        The block was already computed by the price tool from the same bars, so
+        this handler only surfaces it; no second request is made and no other
+        compute tool is consulted.
+        """
+        requested = arguments.get("symbol")
+        if requested and self._symbol and requested != self._symbol:
+            return None, [], [], False, {
+                "code": "INVALID_ARGUMENTS",
+                "message": "This tool only serves the company of the current run; the pipeline fixes symbol, so no other company may be specified.",
+                "retryable": False,
+            }
+        market = ((self._evidence.get("get_price_history") or {}).get("data") or {}).get("market")
+        if not isinstance(market, dict):
+            market = {
+                "status": "unavailable", "window": None, "currency": None,
+                "metrics": {}, "events": [], "relative": None,
+                "warnings": ["No price evidence in this run; market metrics were not computed."],
+            }
+        warnings = list(market.get("warnings") or [])
+        price = self._evidence.get("get_price_history") or {}
+        data = {
+            "market": market,
+            "inputs": [source["source_id"] for source in price.get("sources") or []
+                       if source.get("source_id")],
+        }
+        sources = []
+        if self._symbol:
+            sources.append(save_derived(data, self.output_dir, self._symbol, "derived_market"))
+        return data, sources, warnings, market.get("status") == "partial", None
 
     @staticmethod
     def _error(result, code, message, retryable=False):
@@ -434,7 +526,8 @@ class ToolClient:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             if table:
-                raw.to_csv(path, index_label="Date" if label == "price_history" else "provider_metric")
+                dated = label in ("price_history", "sector_benchmark_history")
+                raw.to_csv(path, index_label="Date" if dated else "provider_metric")
             else:
                 self._write_json(relative, raw)
         except OSError as exc:
@@ -469,6 +562,10 @@ class ToolClient:
         except Exception:
             metadata = {}
         currency = metadata.get("currency")
+        if self._price_table is None:
+            # Later model calls may request another window; the derived block and
+            # the event windows stay anchored to the range the pipeline fetched.
+            self._price_table = table
         if not currency:
             warnings.append("Yahoo did not provide a quote currency; currency is kept as null.")
         source = self._source(context, "price_history",
@@ -482,6 +579,105 @@ class ToolClient:
                 "exchange_timezone": metadata.get("exchangeTimezoneName"),
                 "requested_start_inclusive": args["start"], "requested_end_exclusive": args["end"]}
         return data, [source, metadata_source], warnings, not bool(currency)
+
+    def _compute_relative(self, ticker, args, context):
+        """Excess returns against the sector ETF, fetched here so the tool stands alone."""
+        profile = (self._evidence.get("get_company_profile") or {}).get("data") or {}
+        sector = profile.get("sector")
+        relative = {
+            "status": "unavailable",
+            "benchmark_symbol": None,
+            "benchmark_name": None,
+            "basis": ("Excess return is the arithmetic difference between the stock and "
+                      "ETF returns in percentage points; it is not beta-adjusted."),
+            "windows": {},
+        }
+        if self.demo:
+            warning = "Relative performance is unavailable in demo mode; no ETF request was made."
+            return ({"market": {"relative": relative, "warnings": [warning]}},
+                    [], [warning], False, None)
+        market = ((self._evidence.get("get_price_history") or {}).get("data") or {}).get("market")
+        etf = SECTOR_ETFS.get(sector or "")
+        if not isinstance(market, dict) or not etf:
+            warning = ("Relative performance is unavailable: "
+                       + ("no price evidence was collected." if not isinstance(market, dict)
+                          else f"no sector ETF is mapped for sector {sector!r}."))
+            return ({"market": {"relative": relative, "warnings": [warning]}},
+                    [], [warning], False, None)
+        etf_ticker = self._ticker(etf)
+        table = etf_ticker.history(start=args["start"], end=args["end"], interval="1d",
+                                   auto_adjust=False, actions=True, keepna=True,
+                                   timeout=20, raise_errors=True)
+        if table is None or table.empty:
+            raise DataUnavailable(f"{etf} returned no usable price history.")
+        table = table.sort_index()
+        dates = table.index.date
+        if (dates < date.fromisoformat(args["start"])).any() or (dates >= date.fromisoformat(args["end"])).any():
+            raise ValueError("Provider returned ETF prices outside the requested interval")
+        try:
+            metadata = etf_ticker.get_history_metadata() or {}
+        except Exception:
+            metadata = {}
+        currency = metadata.get("currency")
+        url = f"https://finance.yahoo.com/quote/{etf}/history/"
+        source = self._source(context, "sector_benchmark_history", url,
+                              table.sort_index(), table=True,
+                              parameters={**args, "interval": "1d", "auto_adjust": False,
+                                          "benchmark_symbol": etf})
+        metadata_source = self._source(context, "sector_benchmark_metadata", url, metadata)
+        benchmark_market = derive_market(table, currency)
+        patch = relative_patch(market, benchmark_market, etf, f"{sector} sector ETF")
+        warnings = [f"The benchmark is the single SPDR sector ETF {etf} for {sector}; "
+                    "excess return is an arithmetic difference against the stock, not a beta-adjusted one."]
+        warnings.extend(patch.get("warnings") or [])
+        if not currency:
+            warnings.append("Yahoo did not provide the ETF quote currency; it is kept as null.")
+        data = {
+            "market": patch,
+            "inputs": [item["source_id"] for item in (source, metadata_source)
+                       if item.get("source_id")],
+        }
+        sources = [source, metadata_source,
+                   save_derived(data, self.output_dir, context["company"]["course_symbol"],
+                                "derived_relative")]
+        return data, sources, warnings, not bool(currency), None
+
+    def _compute_events(self, ticker, args, context):
+        """SEC filing windows from the mandatory price bars and a filing index fetched here."""
+        symbol = context["company"]["course_symbol"]
+        if self.demo:
+            warning = "Event windows are unavailable in demo mode; no SEC request was made."
+            return ({"market": {"events": [], "warnings": [warning]}},
+                    [], [warning], False, None)
+        table = self._price_table
+        if table is None or table.empty or not {"Adj Close", "Volume"}.issubset(table.columns):
+            warning = "Event windows are unavailable: no usable price history was collected."
+            return ({"market": {"events": [], "warnings": [warning]}},
+                    [], [warning], False, None)
+        rows, filings = [], []
+        for filing in getattr(ticker, "sec_filings", None) or []:
+            if not isinstance(filing, dict):
+                continue
+            form = filing.get("type")
+            day = str(filing.get("date") or "")[:10]
+            if form not in ("10-K", "10-Q") or not day:
+                continue
+            rows.append({"form_type": form, "filing_date": day,
+                         "accession_number": filing.get("accession_number"),
+                         "exhibits": filing.get("exhibits")})
+            filings.append({"date": day, "form_type": form})
+        index_source = self._source(
+            context, "sec_filings_index_events",
+            f"https://finance.yahoo.com/quote/{context['company']['yahoo_symbol']}/sec-filings/",
+            {"filings": rows})
+        dates = [stamp.date() for stamp in table.index]
+        adjusted = [float(value) for value in table["Adj Close"]]
+        volume = [float(value) for value in table["Volume"]]
+        patch = event_patch(dates, adjusted, volume, filings)
+        warnings = list(patch.get("warnings") or [])
+        data = {"market": patch}
+        sources = [index_source, save_derived(data, self.output_dir, symbol, "derived_events")]
+        return data, sources, warnings, False, None
 
     def _profile(self, ticker, args, context):
         symbol = context["company"]["yahoo_symbol"]
@@ -584,7 +780,12 @@ class ToolClient:
                     warnings.append(f"{statement} is missing metrics in some periods: " + ", ".join(sorted(missing)))
                 if len(periods) < args["periods"]:
                     partial = True
-                    warnings.append(f"{statement} returned {len(periods)} periods, fewer than the {args['periods']} requested.")
+                    # Do not carry the pre-reconciliation request count into the
+                    # model view; it contradicts the period count the graph uses.
+                    warnings.append(
+                        f"{statement} returned {len(periods)} periods with reported data; "
+                        "columns without any reported value were dropped."
+                    )
             except EvidenceStorageError:
                 raise
             except Exception as exc:
@@ -604,6 +805,7 @@ class ToolClient:
         symbol = context["company"]["yahoo_symbol"]
         form_filter = args["form_type"]
         limit = int(args["limit"])
+        include_text = bool(args.get("include_text", True))
 
         raw_filings = getattr(ticker, "sec_filings", None)
         if not raw_filings:
@@ -634,7 +836,7 @@ class ToolClient:
             exhibits = item.get("exhibits") or {}
             doc_url = exhibits.get(item.get("type")) or item.get("edgarUrl")
             excerpt = None
-            if idx == 0 and doc_url and doc_url.startswith("http"):
+            if idx == 0 and include_text and doc_url and doc_url.startswith("http"):
                 try:
                     req = urllib.request.Request(
                         doc_url,

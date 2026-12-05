@@ -35,6 +35,17 @@ _TOKEN = re.compile(
     re.IGNORECASE,
 )
 
+# Window labels are table headers or list items, not money claims: without this
+# mask "1M" is read as one million. The mask keeps the string length so that
+# sentence bounds and snippet offsets stay valid. A currency symbol still wins:
+# "$1M" and "| $1M |" are left in place and verified as an amount.
+_WINDOW_LABEL = re.compile(
+    r"\|[ \t]*(?:1M|3M|6M|12M)[ \t]*(?=\|)"
+    r"|(?<![A-Za-z0-9_$.,])(?:1M|3M|6M|12M)"
+    r"(?:[ \t]*,[ \t]*(?:1M|3M|6M|12M))+(?![\w%])",
+    re.IGNORECASE,
+)
+
 _ADVICE = re.compile(
     r"\b(price target|target price|buy rating|sell rating|hold rating|"
     r"we recommend (buying|selling|holding)|recommend (buying|selling|holding)|"
@@ -370,18 +381,22 @@ def check_finding_citations(report, findings, values=None, index=None):
         if _figure_in_text(report[start:end], value, unit):
             continue
 
-        if numbers:
-            problems.append(
-                f"finding [{finding['id']}] reports {finding.get('metric')} = {value} "
-                f"({finding.get('period_end')}), but the figure beside it is "
-                f"'{numbers[-1][1]}'."
-            )
-        else:
-            problems.append(
-                f"finding [{finding['id']}] has no figure beside it; the citation "
-                "must follow the number it supports."
-            )
+        if not numbers:
+            # A citation on a sentence with no figure makes no quantitative claim,
+            # and every [F#] is stripped before the reader sees the report, so this
+            # is not a reader-facing problem and must not block the writer.
+            continue
+        problems.append(
+            f"finding [{finding['id']}] reports {finding.get('metric')} = {value} "
+            f"({finding.get('period_end')}), but the figure beside it is "
+            f"'{numbers[-1][1]}'."
+        )
     return problems
+
+
+def _mask_window_labels(report):
+    """Blank 1M/3M/6M/12M window labels so they are not read as money amounts."""
+    return _WINDOW_LABEL.sub(lambda match: " " * len(match.group(0)), report)
 
 
 def _check_numbers(report, values):
@@ -395,10 +410,11 @@ def _check_numbers(report, values):
                  or _matches_pair_arithmetic(token, values, kind))
         if found:
             continue
-        snippet = report[max(0, match.start() - 60):match.end() + 60]
+        snippet = " ".join(
+            report[max(0, match.start() - 60):match.end() + 60].split())
         problems.append(
             f"figure `{match.group(0).strip()}` is not traceable to any tool result: "
-            f"…{snippet.strip()}…"
+            f"…{snippet}…"
         )
         if len(problems) >= 8:
             break
@@ -441,7 +457,8 @@ def _check_finding_refs(report, findings):
 def verify_report(report, evidence, derived, findings=None):
     """Return {'blocking': [...], 'warnings': [...]}; blocking items trigger one rewrite."""
     values = collect_evidence_numbers(evidence, derived)
-    blocking = _check_numbers(report, values)
+    scanned = _mask_window_labels(report)
+    blocking = _check_numbers(scanned, values)
     advice = _ADVICE.search(report)
     if advice:
         blocking.append(f"investment-advice wording is not allowed: '{advice.group(0)}'")
@@ -449,7 +466,7 @@ def verify_report(report, evidence, derived, findings=None):
     ref_problems, ref_warnings = _check_finding_refs(report, findings)
     blocking.extend(ref_problems)
     blocking.extend(check_finding_citations(
-        report, findings, values, build_metric_index(evidence, derived),
+        scanned, findings, values, build_metric_index(evidence, derived),
     ))
     warnings = list(ref_warnings)
     if len(report.split()) < 1200:

@@ -82,31 +82,38 @@ Price-history window to request: {price_window} (start inclusive, end exclusive)
 Research plan selected before any data was read:
 {plan}
 
-Computed metrics, already calculated in code from the same statements and the
-price series (quote these values and the periods or windows they belong to
-exactly; never recompute, re-round or re-derive them, and never invent a metric
-that is missing from this block):
+Code-computed metrics are produced by the compute_* tools, not by you. Call them
+before writing: each returns ratios, market statistics, relative performance or
+filing-event windows already calculated in code from the statements and the price
+series. The merged block below shows what has been collected so far in this run
+(it starts empty; every figure you quote must come from a tool result):
 {derived}
 
-Tools that must be used in every run: {required}. The pipeline has already run
-them and their results are in the conversation; use those results and do not call
-them again.
+Tools already run by the pipeline before this conversation: {required}. Their
+results are in the conversation; do not call them again. Every other tool,
+including the compute_* tools and get_filing_section, is yours to call when the
+plan or your analysis needs it.
 
 How to work:
 1. Choose any additional tools and their arguments yourself. Call one, read the
    result, then decide whether you need another. Never call a tool twice with
    identical arguments.
-2. Use the plan's frequency and periods for get_financial_statements unless a
+2. Call the compute_* tools early and once each: they return the code-computed
+   ratios, market statistics, relative performance and event windows the report
+   must quote. If one fails, read the error and either fix the arguments or note
+   the gap; the pipeline backfills what you skip, but the analysis should still
+   explain it.
+3. Use the plan's frequency and periods for get_financial_statements unless a
    different pair is needed to answer the plan's questions.
-3. Use the price window above for get_price_history.
-4. A result with status "error" is information, not a dead end: read the error
+4. Use the price window above for get_price_history.
+5. A result with status "error" is information, not a dead end: read the error
    code, fix the arguments and retry, or report the gap in the analysis.
-5. When the data mode is live, call get_filing_section once before writing:
+6. When the data mode is live, call get_filing_section once before writing:
    form_type "10-K", section "mda" (risk_factors only when the plan asks about a
    named risk). Use it to attribute at least one change that the statements alone
    cannot explain. In synthetic demo mode skip this step. If the call fails,
    state that filing text is unavailable and continue.
-6. When the plan's questions can be answered from what you have, stop calling
+7. When the plan's questions can be answered from what you have, stop calling
    tools and write the analysis. Do not collect data you will not use.
 
 Rules for the analysis:
@@ -221,8 +228,10 @@ Rules:
   value, unit and currency verbatim. The code recomputes those numbers from the
   statements, so your figure must agree with it.
 - The computed block also carries a market section (trailing returns, drawdown,
-  mean volume). When those metrics are present, include them with source "price"
-  and the market window's last_session as period_end.
+  mean volume, moving-average gaps, excess return versus the sector ETF, and SEC
+  filing event windows). When those metrics are present, include them with source
+  "price" and the market window's last_session as period_end; an event-window
+  metric instead uses the event_date shown on that metric.
 - A number that is not in the evidence or in the computed block cannot become a
   finding. Do not round, rescale or re-derive figures.
 - direction: up, down or flat, judged from the evidence for that metric.
@@ -294,7 +303,8 @@ Rules:
 - The cited finding must report that exact figure: the number immediately before
   [F#] must equal the finding's value, in the finding's period. Never attach one
   citation to a sentence with several figures, and never cite a finding for a
-  different metric or period than the one it states.
+  different metric or period than the one it states. A sentence without a figure
+  carries no [F#] citation at all: cite only where the number is written.
 - Use only numbers that appear in the findings or the computed metrics block. Do
   not re-round, and always state the currency exactly as it was given. A
   difference or percentage change between two figures that both appear there is
@@ -304,8 +314,12 @@ Rules:
   from the computed metrics block belong to the period_end shown next to them.
 - The "Price and volume performance" section must use the market findings and the
   market block above: cover the trailing 1M/3M/6M/12M returns, the maximum
-  drawdown and the mean volume whenever they are present. If the block marks a
-  window as skipped, say the history is too short; never estimate it.
+  drawdown and the mean volume whenever they are present. When present, also
+  cover the distance from the 50- and 200-session moving averages, the 50-versus-
+  200 relationship, the excess return against the sector ETF, and the latest
+  10-K/10-Q event window (one-day move, five-day move and event-day volume). If
+  the block marks a window as skipped or a block as unavailable, say the history
+  is too short or the comparison is unavailable; never estimate it.
 - Multi-period figures belong in a table: one row per period, right aligned.
   Directly under each table add exactly one italic line in the form
   "*Source: <what the table shows> from <statement or computed metrics block>,
@@ -315,9 +329,12 @@ Rules:
 - Write 1500 to 2200 words. Do not pad with generic industry commentary.
 - No emoji, no buy/sell/hold recommendation, no target price, no forecast of the
   share price.
-- The market block carries no index benchmark and no historical valuation
-  percentile. Do not claim relative performance or historical cheapness; state
-  under Key uncertainties that neither was available.
+- The relative block compares the stock with one sector ETF only, and the excess
+  return is an arithmetic difference in percentage points, not a beta-adjusted or
+  risk-adjusted figure. Do not describe it as alpha and do not claim a broad
+  index comparison. If the relative block is unavailable, say so under Key
+  uncertainties. No historical valuation percentile is available either; do not
+  claim historical cheapness.
 - Under the last section, end with a "Key uncertainties" list of 3 to 5 items.
 - Do not add a sources, references or tool-call section. The pipeline appends
   them from the audit record.

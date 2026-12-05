@@ -38,7 +38,7 @@ class ToolTests(unittest.TestCase):
         self.financials()
         self.client.call_tool("get_financial_statements", {
             "symbol": "NVDA", "frequency": "quarterly", "periods": 2})
-        derived = self.client.call_tool("compute_derived_metrics", {})
+        derived = self.client.call_tool("compute_financial_metrics", {})
         self.assertEqual(derived["symbol"], "NVDA")
         self.assertEqual(derived["data"]["frequency"], "quarterly")
 

@@ -6,8 +6,10 @@ Two levels of control are deliberately kept apart:
   same pipeline;
 * inside the analyst step the *model* decides which tools to call, with which
   arguments and how many times. More tools will be added later and only the
-  required ones are fixed (``cfg.REQUIRED_TOOLS``), so the code guarantees that
-  floor and leaves everything else to the model.
+  mandatory ones are fixed (``cfg.REQUIRED_TOOLS``) plus the registered compute
+  tools, so the code guarantees that floor and leaves everything else to the
+  model. Tool and metric metadata live in ``tools/client.py`` and
+  ``tools/derived.py``, so this module does not name individual fields.
 
 Two representations of evidence are kept apart as well:
 
@@ -47,7 +49,15 @@ from agent.verify import (
     traceable_value,
     verify_report,
 )
-from tools.client import TOOL_SPECS
+from tools.client import (
+    COMPUTE_TOOLS,
+    TOOL_ENTRIES,
+    TOOL_SPECS,
+    assemble,
+    finding_limit,
+    lookup_metric,
+    merge_derived,
+)
 
 DEFAULT_REQUEST = (
     "Assess this company's recent performance and the forward-looking signals "
@@ -269,19 +279,6 @@ def _derived_value(derived, metric, period_end):
     return None, None
 
 
-_MARKET_FINDING_ORDER = (
-    "price_return_1m", "price_return_3m", "price_return_6m",
-    "price_return_12m", "max_drawdown_pct", "mean_volume",
-)
-_MARKET_HORIZONS = {
-    "price_return_1m": "one month",
-    "price_return_3m": "three months",
-    "price_return_6m": "six months",
-    "price_return_12m": "twelve months",
-}
-_MARKET_HIGH_MATERIALITY = {"price_return_12m", "max_drawdown_pct"}
-
-
 def _market_metrics(derived):
     return ((derived or {}).get("market") or {}).get("metrics") or {}
 
@@ -293,64 +290,6 @@ def _market_cell(derived, metric):
         if cell and metric_key(name) == key:
             return cell
     return None
-
-
-def _market_claim(name, cell, market):
-    last = (market.get("window") or {}).get("last_session") or "the latest session"
-    if name in _MARKET_HORIZONS:
-        return (f"Adjusted close returned {cell['display']} over the trailing "
-                f"{_MARKET_HORIZONS[name]} to {last}.")
-    if name == "max_drawdown_pct":
-        return (f"Maximum peak-to-trough drawdown was {cell['display']} between "
-                f"{cell.get('peak_date')} and {cell.get('trough_date')}.")
-    return f"Mean daily volume over the window was {cell['display']} shares to {last}."
-
-
-def _market_direction(name, cell):
-    value = cell.get("value")
-    if value is None:
-        return None
-    if name == "max_drawdown_pct":
-        return "down" if value > 0 else "flat"
-    if name == "mean_volume":
-        return "flat"
-    if value > 0:
-        return "up"
-    return "down" if value < 0 else "flat"
-
-
-def _deterministic_market_findings(kept, derived):
-    """Add the market findings the report must carry, whatever the model chose.
-
-    The summarizer is a model step, so it can silently omit price coverage. These
-    six figures are already computed in the market block, so the code completes
-    them here and keeps them ahead of the 12-finding cap.
-    """
-    market = (derived or {}).get("market") or {}
-    metrics = market.get("metrics") or {}
-    last = (market.get("window") or {}).get("last_session")
-    if not last:
-        return kept
-    covered = {metric_key(item.get("metric")) for item in kept if item.get("source") == "price"}
-    for name in _MARKET_FINDING_ORDER:
-        cell = metrics.get(name)
-        if cell is None or cell.get("value") is None or name in covered:
-            continue
-        kept.append({
-            "claim": _market_claim(name, cell, market),
-            "metric": name,
-            "value": cell["value"],
-            "unit": cell.get("unit") or "percent",
-            "currency": market.get("currency") if cell.get("unit") == "money" else None,
-            "period_end": last,
-            "period_label": (f"{market['window']['first_session']} to {last}"
-                             if market.get("window") else last),
-            "source": "price",
-            "direction": _market_direction(name, cell),
-            "materiality": "high" if name in _MARKET_HIGH_MATERIALITY else "medium",
-            "confidence": "high",
-        })
-    return kept
 
 
 def _normalize_findings(raw, plan, derived, evidence):
@@ -405,8 +344,9 @@ def _normalize_findings(raw, plan, derived, evidence):
             value = market_cell.get("value")
             unit = market_cell.get("unit") or unit
             currency = None
-            period_end = ((derived.get("market") or {}).get("window") or {}).get(
-                "last_session") or period_end
+            period_end = (market_cell.get("event_date")
+                          or ((derived.get("market") or {}).get("window") or {}).get("last_session")
+                          or period_end)
         elif source == "derived":
             dropped.append(
                 f"The finding '{metric}' ({period_end}) is not in the computed block "
@@ -439,7 +379,7 @@ def _normalize_findings(raw, plan, derived, evidence):
             seen.add(key)
             unique.append(item)
 
-    unique = _deterministic_market_findings(unique, derived)
+    unique = assemble(unique, derived)
 
     focus = list((plan or {}).get("focus") or [])
     unique.sort(key=lambda item: item["period_end"], reverse=True)
@@ -447,14 +387,18 @@ def _normalize_findings(raw, plan, derived, evidence):
     unique.sort(key=lambda item: focus.index(item["metric"]) if item["metric"] in focus
                 else len(focus))
     # The market findings are the price/volume floor, so the cap trims financial
-    # findings first and never removes a protected market item.
-    if len(unique) > 12:
-        overflow = len(unique) - 12
+    # findings first and never removes a protected market item. The cap grows with
+    # every additional market field that actually carries a value, so the new
+    # dimensions cannot crowd out the financial findings.
+    limit = finding_limit(derived)
+    if len(unique) > limit:
+        overflow = len(unique) - limit
         for position in range(len(unique) - 1, -1, -1):
             if overflow == 0:
                 break
             item = unique[position]
-            if item.get("source") == "price" and metric_key(item["metric"]) in _MARKET_FINDING_ORDER:
+            spec = lookup_metric(item["metric"]) if item.get("source") == "price" else None
+            if spec is not None and spec.protected:
                 continue
             unique.pop(position)
             overflow -= 1
@@ -526,8 +470,19 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
         seen_sources, cache = set(), {}
         executed = 0
 
+        derived_patches = []
+
         def run_tool(name, arguments):
             nonlocal executed
+            # One run serves one company: the model may not point a tool at
+            # another ticker, because that would clear the evidence it depends on.
+            arguments = dict(arguments or {})
+            if "symbol" in arguments:
+                arguments["symbol"] = symbol
+            # A model-chosen window would compare the stock and the ETF over
+            # different ranges, so the pipeline window always wins.
+            if name in COMPUTE_TOOLS and TOOL_ENTRIES[name].date_range:
+                arguments.update({"start": start, "end": end})
             key = (name, json.dumps(arguments, sort_keys=True, ensure_ascii=False))
             if key in cache:
                 return cache[key]
@@ -535,6 +490,8 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
             envelope = client.call_tool(name, arguments)
             cache[key] = envelope
             evidence.append(envelope)
+            if name in COMPUTE_TOOLS and envelope.get("status") != "error":
+                derived_patches.append(envelope.get("data") or {})
             tool_log.append({
                 "tool": name,
                 "arguments": arguments,
@@ -556,6 +513,7 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
             },
             "get_price_history": {"symbol": symbol, "start": start, "end": end},
         }
+        required_names = list(cfg.REQUIRED_TOOLS)
 
         def bundle(analysis, derived):
             return {
@@ -568,15 +526,20 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
                 "derived": derived,
             }
 
-        # The mandatory tools run before any prose exists: the ratios have to be
-        # computed in code first, and the model must quote them rather than do the
-        # arithmetic itself. Their projections are handed to the model below.
+        # The mandatory tools run before any prose exists: they are the evidence
+        # floor. Compute tools are not prefetched; the model calls them, and any it
+        # skips are filled in after the loop so the derived block stays complete.
         prefetched = [_projection(run_tool(name, required_arguments[name]))
-                      for name in cfg.REQUIRED_TOOLS]
-        # The ratios come from a registered tool that reads the statements fetched
-        # just above, so the planner's frequency and period count are the only
-        # range it can possibly use.
-        derived = run_tool("compute_derived_metrics", {}).get("data") or {}
+                      for name in required_names]
+        derived = {}
+
+        def finalize_derived():
+            """Run the compute tools the model skipped, then merge every patch."""
+            called = {entry["tool"] for entry in tool_log}
+            for name in COMPUTE_TOOLS:
+                if name not in called:
+                    run_tool(name, {"symbol": symbol})
+            return merge_derived(*derived_patches) if derived_patches else {}
 
         # Reconcile the plan with what the provider actually returned before any
         # prompt sees it, so the model is never asked to deliver periods that carry
@@ -588,7 +551,8 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
             plan = {**plan, "periods": available}
 
         if llm is None:
-            return bundle("[DRY RUN] analyst model skipped: only the mandatory tools were called.", derived)
+            return bundle("[DRY RUN] analyst model skipped: only the mandatory tools "
+                          "and the backfilled compute tools were called.", finalize_derived())
 
         company = cfg.CATALOG[symbol]
         messages = [
@@ -596,7 +560,7 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
                 company=company["name"], symbol=symbol, mode=mode,
                 today=date.today().isoformat(), price_window=f"{start} to {end}",
                 plan=_as_json(plan), derived=_as_json(derived),
-                required=", ".join(cfg.REQUIRED_TOOLS),
+                required=", ".join(required_names),
             )),
             HumanMessage(content=(
                 "The mandatory tools have already run; their results are below.\n\n"
@@ -634,7 +598,7 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
                 "metrics above."
             )))
             text = _message_text(llm.invoke(messages)).strip()
-        return bundle(text, derived)
+        return bundle(text, finalize_derived())
 
     def _context(state: ResearchState) -> dict:
         company = cfg.CATALOG[state["symbol"]]
@@ -752,7 +716,10 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
         lines = [body, "", "## Data and provenance", ""]
         lines.append(f"- Data mode: {'synthetic demo' if demo else 'live provider'}")
         if state["warnings"]:
-            lines.extend(f"- Warning: {warning}" for warning in state["warnings"])
+            lines.extend(
+                f"- Warning: {' '.join(str(warning).split())}"
+                for warning in state["warnings"]
+            )
         lines.extend(["", "## Tool calls", ""])
         for entry in state["tool_log"]:
             status = entry["status"] + (f" ({entry['error']})" if entry["error"] else "")

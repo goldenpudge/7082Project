@@ -38,8 +38,8 @@ LIVE_PRICE_YEARS = 3
 # every run must cover these tools even if the model skips one of them. Optional
 # tools added later are left entirely to the model.
 REQUIRED_TOOLS = ["get_company_profile", "get_financial_statements", "get_price_history"]
-MAX_TOOL_ROUNDS = 3  # model turns that may request tools
-MAX_TOOL_CALLS = 8  # hard cap on executed tool calls per company
+MAX_TOOL_ROUNDS = 4  # model turns that may request tools
+MAX_TOOL_CALLS = 12  # hard cap on executed tool calls per company
 
 REPORT_SECTIONS = [
     "Business snapshot",
