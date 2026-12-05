@@ -30,6 +30,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 
 from agent import config as cfg
+from agent.market import market_paragraph, market_source_id
 from agent.prompts import (
     ANALYST_PROMPT,
     FINDINGS_SCHEMA,
@@ -42,6 +43,7 @@ from agent.prompts import (
 )
 from agent.verify import (
     build_metric_index,
+    fill_market_section,
     match_statement_finding,
     metric_key,
     traceable_value,
@@ -72,6 +74,8 @@ class ResearchState(TypedDict, total=False):
     tool_log: list  # which tools the model chose, with which arguments and status
     warnings: list
     derived: dict  # ratios computed in code from the statement evidence
+    market_summary: str  # formatted from the mandatory price request for this company
+    market_source_id: str | None
     analysis: str
     findings: dict  # structured, numbered, evidence-checked claims from the summarizer
     summary: str  # unstructured fallback, used only when findings are unavailable
@@ -80,6 +84,7 @@ class ResearchState(TypedDict, total=False):
     verify_attempts: int
     verify_feedback: str
     verify_retry: bool
+    verify_blocking: list[str]
 
 
 def build_llm():
@@ -459,6 +464,8 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
                 "warnings": _dedupe(warnings),
                 "analysis": analysis,
                 "derived": derived,
+                "market_summary": market_summary,
+                "market_source_id": price_source_id,
             }
 
         # The mandatory tools run before any prose exists: the ratios have to be
@@ -466,6 +473,9 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
         # arithmetic itself. Their projections are handed to the model below.
         prefetched = [_projection(run_tool(name, required_arguments[name]))
                       for name in cfg.REQUIRED_TOOLS]
+        price = next(item for item in evidence if item["tool"] == "get_price_history")
+        market_summary = market_paragraph(price, symbol, (start, end))
+        price_source_id = market_source_id(price, symbol, (start, end))
         # The ratios come from a registered tool that reads the statements fetched
         # just above, so the planner's frequency and period count are the only
         # range it can possibly use.
@@ -603,11 +613,13 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
             findings=findings_block,
             analysis=state.get("analysis") or "",
             derived=_as_json(state.get("derived") or {}),
+            market_summary=state["market_summary"],
             feedback=feedback,
             sections="\n".join(f"## {name}" for name in cfg.REPORT_SECTIONS),
             **_context(state),
         )
-        return {"report": _message_text(llm.invoke(prompt)), "verify_feedback": ""}
+        draft = _message_text(llm.invoke(prompt))
+        return {"report": fill_market_section(draft, state["market_summary"]), "verify_feedback": ""}
 
     def verify_node(state: ResearchState) -> dict:
         """Deterministic gate between the draft and the audit appendix."""
@@ -618,6 +630,7 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
             state.get("evidence") or [],
             state.get("derived") or {},
             findings=state.get("findings") or {},
+            market_summary=state["market_summary"],
         )
         attempts = state.get("verify_attempts", 0)
         if result["blocking"] and attempts < 1:
@@ -628,7 +641,8 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
             }
         injected = [f"Automated check: {item}" for item in result["blocking"]]
         injected.extend(result["warnings"])
-        return {"verify_retry": False, "warnings": _dedupe(state.get("warnings") or []) + injected}
+        return {"verify_retry": False, "verify_blocking": result["blocking"],
+                "warnings": _dedupe(state.get("warnings") or []) + injected}
 
     def after_verify(state: ResearchState) -> str:
         return "writer" if state.get("verify_retry") else "finalize"
@@ -638,6 +652,8 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
         symbol = state["symbol"]
         # Finding ids are an intermediate aid; the reader never sees them.
         body = re.sub(r"[ \t]*\[F\d+\]", "", state["report"]).rstrip()
+        if state.get("verify_blocking"):
+            body = "> **Draft requires review.** See the automated checks in Data and provenance.\n\n" + body
         if demo:
             body = ("> **Synthetic demo data.** Every figure below comes from an invented "
                     "teaching provider, not from a real filing.\n\n" + body)
@@ -651,6 +667,8 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
             arguments = json.dumps(entry["arguments"], ensure_ascii=False, sort_keys=True)
             lines.append(f"- `{entry['tool']}` — `{arguments}` — {status}")
         lines.extend(["", "## Sources", ""])
+        if llm is not None and state.get("market_source_id"):
+            lines.extend([f"Market reference [M1] corresponds to `{state['market_source_id']}` below.", ""])
         for source in state["sources"]:
             if source.get("source_url"):
                 url = source["source_url"]

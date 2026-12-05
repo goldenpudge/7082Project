@@ -263,6 +263,9 @@ never recompute, re-round or re-derive them):
 Structured findings (the quantitative layer, one id per finding):
 {findings}
 
+Verified market evidence for this company's requested price window:
+{market_summary}
+
 Analyst text (the qualitative layer: attribution, causality and caveats):
 {analysis}
 
@@ -273,21 +276,27 @@ Structure, in this order:
 {sections}
 
 Rules:
+- The application fills the "Price and volume performance" section from the
+  verified market evidence above. Leave its heading in place and put [MARKET]
+  alone below it. Use the "Recent trajectory and forward-looking signals"
+  section for supported market interpretation and the business snapshot for
+  relevant, dated valuation figures. You may cite the supplied
+  market facts with [M1] where available. Respect limitations in that evidence.
 - The findings are the authoritative quantitative layer. When the analyst text
   disagrees with a finding, follow the finding and record the discrepancy under
   Key uncertainties. Use the analyst text to explain why a figure moved, to
   attribute a change and to qualify it; do not take a number from the analyst
-  text that is not also in a finding or in the computed block.
+  text that is not also in a finding, the computed block, or verified market evidence.
 - Every sentence that contains a figure must cite the finding it came from,
   immediately after the figure, as [F1], [F2], and so on, using the ids in the
-  findings block. A figure taken from the computed block instead may be cited by
-  its period. Do not write any [F#] citation when the findings block says
+  findings block. Cite a computed figure by its period, or a verified market
+  figure with [M1]. Do not write any [F#] citation when the findings block says
   STRUCTURED FINDINGS UNAVAILABLE.
 - The cited finding must report that exact figure: the number immediately before
   [F#] must equal the finding's value, in the finding's period. Never attach one
   citation to a sentence with several figures, and never cite a finding for a
   different metric or period than the one it states.
-- Use only numbers that appear in the findings or the computed metrics block. Do
+- Use only numbers from the findings, the computed metrics block or verified market evidence. Do
   not re-round, and always state the currency exactly as it was given. A
   difference or percentage change between two figures that both appear there is
   allowed; name both figures in the same sentence.

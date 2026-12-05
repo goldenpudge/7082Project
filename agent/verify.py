@@ -16,6 +16,21 @@ import bisect
 import re
 
 from agent import config as cfg
+from agent.market import market_paragraph
+
+
+# Match one Markdown level-two section, stopping before the next section.
+_MARKET_SECTION = re.compile(
+    r"^(?P<heading>##[ \t]+Price and volume performance[ \t]*)\r?\n"
+    r"(?P<body>.*?)(?=^#{1,2}[ \t]+|\Z)", re.MULTILINE | re.DOTALL,
+)
+
+
+def fill_market_section(draft, paragraph):
+    """Fill only the market section. Missing or duplicate headings go to the verifier."""
+    if len(list(_MARKET_SECTION.finditer(draft))) != 1:
+        return draft
+    return _MARKET_SECTION.sub(lambda m: f"{m['heading']}\n\n{paragraph}\n\n", draft)
 
 _UNIT = {
     "thousand": 1e3, "k": 1e3,
@@ -432,10 +447,22 @@ def _check_finding_refs(report, findings):
     return problems, warnings
 
 
-def verify_report(report, evidence, derived, findings=None):
+def verify_report(report, evidence, derived, findings=None, *, market_summary=None):
     """Return {'blocking': [...], 'warnings': [...]}; blocking items trigger one rewrite."""
     values = collect_evidence_numbers(evidence, derived)
-    blocking = _check_numbers(report, values)
+    if market_summary is None:
+        price = next((entry for entry in evidence if entry.get("tool") == "get_price_history"), None)
+        market_summary = market_paragraph(price)
+    market_sections = list(_MARKET_SECTION.finditer(report))
+    market_ok = (len(market_sections) == 1 and
+                 market_sections[0]["body"].split() == market_summary.split())
+    # The canonical paragraph is checked in full, including dates, sign, units
+    # and citation. Apply the looser numeric scan to the model-written text.
+    numeric_text = _MARKET_SECTION.sub("", report) if market_ok else report
+    blocking = _check_numbers(numeric_text, values)
+    if not market_ok:
+        blocking.append("The price and volume section must contain the verified market summary: "
+                        + market_summary)
     advice = _ADVICE.search(report)
     if advice:
         blocking.append(f"investment-advice wording is not allowed: '{advice.group(0)}'")
