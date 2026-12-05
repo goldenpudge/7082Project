@@ -184,6 +184,12 @@ def build_metric_index(evidence, derived):
         for metric, cell in (period.get("metrics") or {}).items():
             if isinstance(cell, dict):
                 index[("derived", period_end, metric_key(metric))] = cell.get("value")
+    market = derived.get("market") or {}
+    last_session = (market.get("window") or {}).get("last_session")
+    if last_session:
+        for metric, cell in (market.get("metrics") or {}).items():
+            if isinstance(cell, dict):
+                index[("price", last_session, metric_key(metric))] = cell.get("value")
     return index
 
 

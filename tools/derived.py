@@ -6,9 +6,11 @@ with a sha256, so every ratio quoted in a report can be traced back to the
 periods it came from. A model may quote these values; it must not recompute them.
 """
 
-from datetime import datetime, timezone
+from bisect import bisect_left, bisect_right
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 
 # (output name, numerator metric, denominator metric, kind)
@@ -47,6 +49,146 @@ def _period_table(envelope):
     return table
 
 
+_RETURN_WINDOWS = (
+    ("price_return_1m", 30),
+    ("price_return_3m", 91),
+    ("price_return_6m", 182),
+    ("price_return_12m", 365),
+)
+
+_MARKET_BASIS = (
+    "Returns use Adj Close and a calendar lookback (30/91/182/365 days), taking the "
+    "last session at or before the target date; YTD uses the last session of the "
+    "previous calendar year. Drawdown is the deepest peak-to-trough decline inside "
+    "the window. Volatility is the sample standard deviation of daily log returns "
+    "times the square root of 252. Missing windows are skipped, never filled with zero."
+)
+
+
+def _market_cell(value, unit):
+    if unit == "percent":
+        return {"value": round(value, 2), "unit": "percent", "display": f"{value:.1f}%"}
+    if unit == "ratio":
+        return {"value": round(value, 4), "unit": "ratio", "display": f"{value:.2f}"}
+    if unit == "count":
+        return {"value": float(round(value)), "unit": "count", "display": _pretty(value)}
+    return {"value": round(value, 2), "unit": "money", "display": _pretty(value)}
+
+
+def _at_or_before(dates, target):
+    """Index of the last session on or before ``target``, or None."""
+    index = bisect_right(dates, target) - 1
+    return index if index >= 0 else None
+
+
+def derive_market(table, currency=None):
+    """Market aggregates computed in code from the daily bars already fetched.
+
+    The block is attached to the price evidence by the price tool and surfaced
+    through ``compute_derived_metrics``; no additional network request is made.
+    """
+    block = {
+        "status": "unavailable",
+        "window": None,
+        "currency": currency,
+        "basis": _MARKET_BASIS,
+        "metrics": {},
+        "warnings": [],
+    }
+    if table is None or len(table) < 2:
+        block["warnings"].append("Too few price sessions; market metrics were not computed.")
+        return block
+    required = ["Close", "Adj Close", "Volume"]
+    if not set(required).issubset(table.columns):
+        block["warnings"].append("Price data lacks Close, Adj Close or Volume; market metrics were not computed.")
+        return block
+
+    dates = [stamp.date() for stamp in table.index]
+    adjusted = [float(value) for value in table["Adj Close"]]
+    close = [float(value) for value in table["Close"]]
+    volume = [float(value) for value in table["Volume"]]
+    first, last = dates[0], dates[-1]
+    block["window"] = {
+        "first_session": first.isoformat(),
+        "last_session": last.isoformat(),
+        "sessions": len(dates),
+    }
+    metrics, warnings = block["metrics"], block["warnings"]
+    metrics["last_close"] = _market_cell(close[-1], "money")
+
+    for name, days in _RETURN_WINDOWS:
+        target = last - timedelta(days=days)
+        index = _at_or_before(dates, target)
+        if target < first or index is None:
+            warnings.append(f"{name} needs {days} calendar days of history; the window starts at {first}.")
+            continue
+        base = adjusted[index]
+        if base <= 0:
+            warnings.append(f"{name} skipped: the base adjusted close is not positive.")
+            continue
+        metrics[name] = _market_cell((adjusted[-1] / base - 1) * 100, "percent")
+
+    previous_year_end = date(last.year - 1, 12, 31)
+    index = _at_or_before(dates, previous_year_end)
+    if previous_year_end < first or index is None:
+        warnings.append("price_return_ytd needs the previous calendar year's last session; the window starts later.")
+    elif adjusted[index] > 0:
+        metrics["price_return_ytd"] = _market_cell((adjusted[-1] / adjusted[index] - 1) * 100, "percent")
+
+    start_52w = last - timedelta(days=365)
+    start_index = bisect_left(dates, start_52w)
+    if start_index < len(dates):
+        window_dates = dates[start_index:]
+        window_values = adjusted[start_index:]
+        high = max(window_values)
+        low = min(window_values)
+        high_cell = _market_cell(high, "money")
+        high_cell["date"] = window_dates[window_values.index(high)].isoformat()
+        low_cell = _market_cell(low, "money")
+        low_cell["date"] = window_dates[window_values.index(low)].isoformat()
+        metrics["high_52w"] = high_cell
+        metrics["low_52w"] = low_cell
+        if high > 0:
+            metrics["pct_from_52w_high"] = _market_cell((adjusted[-1] / high - 1) * 100, "percent")
+    else:
+        warnings.append("52-week high/low skipped: the window is shorter than one year.")
+
+    peak = adjusted[0]
+    peak_date = dates[0]
+    peak_at = trough_at = dates[0]
+    drawdown = 0.0
+    for day, value in zip(dates, adjusted):
+        if value > peak:
+            peak, peak_date = value, day
+        change = (value / peak - 1) * 100
+        if change < drawdown:
+            drawdown, peak_at, trough_at = change, peak_date, day
+    drawdown_cell = _market_cell(abs(drawdown), "percent")
+    drawdown_cell.update(peak_date=peak_at.isoformat(), trough_date=trough_at.isoformat())
+    metrics["max_drawdown_pct"] = drawdown_cell
+
+    returns = [math.log(current / previous)
+               for previous, current in zip(adjusted, adjusted[1:]) if previous > 0]
+    if len(returns) >= 2:
+        mean = sum(returns) / len(returns)
+        variance = sum((value - mean) ** 2 for value in returns) / (len(returns) - 1)
+        metrics["volatility_annualized_pct"] = _market_cell(math.sqrt(variance) * math.sqrt(252) * 100, "percent")
+    else:
+        warnings.append("Annualised volatility skipped: fewer than two daily returns.")
+
+    metrics["mean_volume"] = _market_cell(sum(volume) / len(volume), "count")
+    if len(volume) >= 252:
+        recent = sum(volume[-20:]) / 20
+        baseline = sum(volume[-252:]) / 252
+        if baseline:
+            metrics["volume_20d_vs_252d"] = _market_cell(recent / baseline, "ratio")
+    else:
+        warnings.append("20-day versus 252-day volume ratio skipped: fewer than 252 sessions.")
+
+    block["status"] = "ok" if not warnings else "partial"
+    return block
+
+
 def _divide(numerator, denominator):
     if numerator is None or denominator in (None, 0):
         return None
@@ -68,12 +210,14 @@ def _pretty(value):
 
 
 def derive_metrics(envelopes):
-    """Compute the ratio block from evidence envelopes already in the audit record."""
+    """Compute the ratio and market blocks from evidence already in the audit record."""
     financials = next((item for item in envelopes
                        if item.get("tool") == "get_financial_statements"
                        and (item.get("data") or {}).get("statements")), None)
     profile = next((item for item in envelopes
                     if item.get("tool") == "get_company_profile" and item.get("data")), None)
+    price = next((item for item in envelopes
+                  if item.get("tool") == "get_price_history" and item.get("data")), None)
     derived = {
         "status": "unavailable",
         "frequency": None,
@@ -81,9 +225,28 @@ def derive_metrics(envelopes):
         "basis": _BASIS,
         "periods": [],
         "valuation": None,
+        "market": None,
         "warnings": [],
         "inputs": [],
     }
+    if price is not None:
+        derived["inputs"].extend(source["source_id"] for source in price.get("sources") or []
+                                 if source.get("source_id"))
+        market = price["data"].get("market")
+        if isinstance(market, dict):
+            derived["market"] = market
+        else:
+            derived["market"] = {
+                "status": "unavailable", "window": None, "currency": None,
+                "metrics": {}, "basis": _MARKET_BASIS,
+                "warnings": ["The price evidence carried no market block; market metrics were not computed."],
+            }
+    else:
+        derived["market"] = {
+            "status": "unavailable", "window": None, "currency": None,
+            "metrics": {}, "basis": _MARKET_BASIS,
+            "warnings": ["No price evidence in this run; market metrics were not computed."],
+        }
     if financials is None:
         derived["warnings"].append("No usable financial statement evidence; derived metrics were not computed.")
         return derived

@@ -269,6 +269,90 @@ def _derived_value(derived, metric, period_end):
     return None, None
 
 
+_MARKET_FINDING_ORDER = (
+    "price_return_1m", "price_return_3m", "price_return_6m",
+    "price_return_12m", "max_drawdown_pct", "mean_volume",
+)
+_MARKET_HORIZONS = {
+    "price_return_1m": "one month",
+    "price_return_3m": "three months",
+    "price_return_6m": "six months",
+    "price_return_12m": "twelve months",
+}
+_MARKET_HIGH_MATERIALITY = {"price_return_12m", "max_drawdown_pct"}
+
+
+def _market_metrics(derived):
+    return ((derived or {}).get("market") or {}).get("metrics") or {}
+
+
+def _market_cell(derived, metric):
+    """The computed market cell for a metric label, or None."""
+    key = metric_key(metric)
+    for name, cell in _market_metrics(derived).items():
+        if cell and metric_key(name) == key:
+            return cell
+    return None
+
+
+def _market_claim(name, cell, market):
+    last = (market.get("window") or {}).get("last_session") or "the latest session"
+    if name in _MARKET_HORIZONS:
+        return (f"Adjusted close returned {cell['display']} over the trailing "
+                f"{_MARKET_HORIZONS[name]} to {last}.")
+    if name == "max_drawdown_pct":
+        return (f"Maximum peak-to-trough drawdown was {cell['display']} between "
+                f"{cell.get('peak_date')} and {cell.get('trough_date')}.")
+    return f"Mean daily volume over the window was {cell['display']} shares to {last}."
+
+
+def _market_direction(name, cell):
+    value = cell.get("value")
+    if value is None:
+        return None
+    if name == "max_drawdown_pct":
+        return "down" if value > 0 else "flat"
+    if name == "mean_volume":
+        return "flat"
+    if value > 0:
+        return "up"
+    return "down" if value < 0 else "flat"
+
+
+def _deterministic_market_findings(kept, derived):
+    """Add the market findings the report must carry, whatever the model chose.
+
+    The summarizer is a model step, so it can silently omit price coverage. These
+    six figures are already computed in the market block, so the code completes
+    them here and keeps them ahead of the 12-finding cap.
+    """
+    market = (derived or {}).get("market") or {}
+    metrics = market.get("metrics") or {}
+    last = (market.get("window") or {}).get("last_session")
+    if not last:
+        return kept
+    covered = {metric_key(item.get("metric")) for item in kept if item.get("source") == "price"}
+    for name in _MARKET_FINDING_ORDER:
+        cell = metrics.get(name)
+        if cell is None or cell.get("value") is None or name in covered:
+            continue
+        kept.append({
+            "claim": _market_claim(name, cell, market),
+            "metric": name,
+            "value": cell["value"],
+            "unit": cell.get("unit") or "percent",
+            "currency": market.get("currency") if cell.get("unit") == "money" else None,
+            "period_end": last,
+            "period_label": (f"{market['window']['first_session']} to {last}"
+                             if market.get("window") else last),
+            "source": "price",
+            "direction": _market_direction(name, cell),
+            "materiality": "high" if name in _MARKET_HIGH_MATERIALITY else "medium",
+            "confidence": "high",
+        })
+    return kept
+
+
 def _normalize_findings(raw, plan, derived, evidence):
     """Validate, align to the computed block, dedupe, order and number the findings.
 
@@ -314,6 +398,15 @@ def _normalize_findings(raw, plan, derived, evidence):
                 dropped.append(f"The finding '{metric}' was dropped: {problem}.")
                 continue
             value = expected
+        elif source == "price" and (market_cell := _market_cell(derived, metric)) is not None:
+            # Market figures are computed in code, so align the model's finding to
+            # the computed cell instead of trusting its own number or date.
+            metric = metric_key(metric)
+            value = market_cell.get("value")
+            unit = market_cell.get("unit") or unit
+            currency = None
+            period_end = ((derived.get("market") or {}).get("window") or {}).get(
+                "last_session") or period_end
         elif source == "derived":
             dropped.append(
                 f"The finding '{metric}' ({period_end}) is not in the computed block "
@@ -346,11 +439,25 @@ def _normalize_findings(raw, plan, derived, evidence):
             seen.add(key)
             unique.append(item)
 
+    unique = _deterministic_market_findings(unique, derived)
+
     focus = list((plan or {}).get("focus") or [])
     unique.sort(key=lambda item: item["period_end"], reverse=True)
     unique.sort(key=lambda item: _MATERIALITY.get(item["materiality"], 1))
     unique.sort(key=lambda item: focus.index(item["metric"]) if item["metric"] in focus
                 else len(focus))
+    # The market findings are the price/volume floor, so the cap trims financial
+    # findings first and never removes a protected market item.
+    if len(unique) > 12:
+        overflow = len(unique) - 12
+        for position in range(len(unique) - 1, -1, -1):
+            if overflow == 0:
+                break
+            item = unique[position]
+            if item.get("source") == "price" and metric_key(item["metric"]) in _MARKET_FINDING_ORDER:
+                continue
+            unique.pop(position)
+            overflow -= 1
     for index, item in enumerate(unique, 1):
         item["id"] = f"F{index}"
     return unique, dropped
@@ -603,6 +710,7 @@ def build_graph(client, llm=None, *, demo=False, output_dir=None):
             findings=findings_block,
             analysis=state.get("analysis") or "",
             derived=_as_json(state.get("derived") or {}),
+            market=_as_json((state.get("derived") or {}).get("market") or {}),
             feedback=feedback,
             sections="\n".join(f"## {name}" for name in cfg.REPORT_SECTIONS),
             **_context(state),

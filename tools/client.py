@@ -18,7 +18,7 @@ from jsonschema import Draft202012Validator
 import pandas as pd
 
 from paths import ROOT
-from tools.derived import derive_metrics, save_derived
+from tools.derived import derive_market, derive_metrics, save_derived
 from tools.market_data import resolve_company, summarize_prices
 
 SCHEMA_VERSION = "0.2"
@@ -28,7 +28,7 @@ SPECS = {spec["name"]: spec for spec in TOOL_SPECS}
 # These tools compute from evidence already fetched in this run, so they are
 # dispatched before a ticker is created or a provider run folder is opened.
 LOCAL_TOOLS = {"compute_derived_metrics"}
-EVIDENCE_TOOLS = ("get_financial_statements", "get_company_profile")
+EVIDENCE_TOOLS = ("get_financial_statements", "get_company_profile", "get_price_history")
 
 # (stable metric name, provider row candidates, unit type)
 STATEMENTS = {
@@ -457,6 +457,7 @@ class ToolClient:
                                timeout=20, raise_errors=True)
         if table is None or table.empty:
             raise DataUnavailable("The price history is empty; an empty result must not be read as a 0% move.")
+        table = table.sort_index()
         summary = summarize_prices(table)
         dates = table.index.date
         if (dates < date.fromisoformat(args["start"])).any() or (dates >= date.fromisoformat(args["end"])).any():
@@ -477,6 +478,7 @@ class ToolClient:
         metadata_source = self._source(context, "history_metadata",
                                        source["source_url"], metadata)
         data = {"summary": {**summary, "currency": currency, "source_id": source["source_id"]},
+                "market": derive_market(table, currency),
                 "exchange_timezone": metadata.get("exchangeTimezoneName"),
                 "requested_start_inclusive": args["start"], "requested_end_exclusive": args["end"]}
         return data, [source, metadata_source], warnings, not bool(currency)
