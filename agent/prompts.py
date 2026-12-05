@@ -82,9 +82,10 @@ Price-history window to request: {price_window} (start inclusive, end exclusive)
 Research plan selected before any data was read:
 {plan}
 
-Computed metrics, already calculated in code from the same statements (quote these
-values and the periods they belong to exactly; never recompute, re-round or
-re-derive them, and never invent a metric that is missing from this block):
+Computed metrics, already calculated in code from the same statements and the
+price series (quote these values and the periods or windows they belong to
+exactly; never recompute, re-round or re-derive them, and never invent a metric
+that is missing from this block):
 {derived}
 
 Tools that must be used in every run: {required}. The pipeline has already run
@@ -172,7 +173,7 @@ FINDINGS_SCHEMA = {
                     "currency": {"type": "string"},
                     "period_end": {
                         "type": "string",
-                        "description": "The period_end exactly as the tool result shows it.",
+                        "description": "The period_end exactly as the tool result shows it. For a market finding, use the market window's last_session.",
                     },
                     "period_label": {"type": "string"},
                     "source": {
@@ -219,6 +220,9 @@ Rules:
 - When the computed block has the same metric and the same period_end, copy its
   value, unit and currency verbatim. The code recomputes those numbers from the
   statements, so your figure must agree with it.
+- The computed block also carries a market section (trailing returns, drawdown,
+  mean volume). When those metrics are present, include them with source "price"
+  and the market window's last_session as period_end.
 - A number that is not in the evidence or in the computed block cannot become a
   finding. Do not round, rescale or re-derive figures.
 - direction: up, down or flat, judged from the evidence for that metric.
@@ -260,6 +264,10 @@ Computed metrics, calculated in code from the statements (quote them exactly;
 never recompute, re-round or re-derive them):
 {derived}
 
+Market data calculated in code from the price series (quote it exactly; it is the
+authoritative source for the "Price and volume performance" section):
+{market}
+
 Structured findings (the quantitative layer, one id per finding):
 {findings}
 
@@ -294,6 +302,10 @@ Rules:
 - Say where a figure comes from in the sentence itself: the statement and period
   ("FY2024 income statement"), or the price window for market data. Figures taken
   from the computed metrics block belong to the period_end shown next to them.
+- The "Price and volume performance" section must use the market findings and the
+  market block above: cover the trailing 1M/3M/6M/12M returns, the maximum
+  drawdown and the mean volume whenever they are present. If the block marks a
+  window as skipped, say the history is too short; never estimate it.
 - Multi-period figures belong in a table: one row per period, right aligned.
   Directly under each table add exactly one italic line in the form
   "*Source: <what the table shows> from <statement or computed metrics block>,
@@ -303,6 +315,9 @@ Rules:
 - Write 1500 to 2200 words. Do not pad with generic industry commentary.
 - No emoji, no buy/sell/hold recommendation, no target price, no forecast of the
   share price.
+- The market block carries no index benchmark and no historical valuation
+  percentile. Do not claim relative performance or historical cheapness; state
+  under Key uncertainties that neither was available.
 - Under the last section, end with a "Key uncertainties" list of 3 to 5 items.
 - Do not add a sources, references or tool-call section. The pipeline appends
   them from the audit record.
